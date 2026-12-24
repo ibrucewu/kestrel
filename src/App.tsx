@@ -10,6 +10,10 @@ import { PluginsPanel } from "./components/PluginsPanel";
 import { DiffModal } from "./components/DiffModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { AboutModal } from "./components/AboutModal";
+import {
+  ConfirmModal,
+  type ConfirmDialogState,
+} from "./components/ConfirmModal";
 import { TabBar } from "./components/TabBar";
 import { EditorPane } from "./components/EditorPane";
 import { WelcomeView } from "./components/WelcomeView";
@@ -92,7 +96,10 @@ import {
   onLspDiagnostics,
   onLspProgress,
   onLspStatus,
+  confirmExit,
+  onExitRequested,
   onMenuAction,
+  onWindowCloseRequested,
   onRunnerFinished,
   onRunnerOutput,
   parseKotlinOutline,
@@ -219,6 +226,7 @@ export const App: React.FC = () => {
   );
   const [pendingEditorOp, setPendingEditorOp] = useState<PendingEditorOp | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
   const [focusNonce, setFocusNonce] = useState(0);
 
   const toastIdRef = useRef(0);
@@ -319,6 +327,12 @@ export const App: React.FC = () => {
       setToast((curr) => (curr?.id === id ? null : curr));
     }, 2600);
   }, []);
+
+  // Bilingual copy for confirmation dialogs (follows the UI language setting)
+  const ct = useCallback(
+    (zh: string, en: string) => (langRef.current === "en-US" ? en : zh),
+    []
+  );
 
   useEffect(() => {
     getSampleProjectPath()
@@ -860,12 +874,12 @@ export const App: React.FC = () => {
   );
 
   const handleSaveTab = useCallback(
-    async (path: string) => {
+    async (path: string): Promise<boolean> => {
       const target = tabsRef.current.find((t) => t.path === path);
-      if (!target || target.isBinary) return;
+      if (!target || target.isBinary) return false;
       if (target.isReadOnly) {
         showToast("info", "外部库源码为只读文件，无法保存修改");
-        return;
+        return false;
       }
       const liveContent = liveContentGetterRef.current?.(path) ?? target.content;
       try {
@@ -894,24 +908,28 @@ export const App: React.FC = () => {
           void refreshActiveGitGutter(workspacePath, target.path, true);
         }
         showToast("success", `已保存 ${target.name}`);
+        return true;
       } catch (err) {
         showToast("error", `保存失败：${String(err)}`);
+        return false;
       }
     },
     [workspacePath, gitStatus?.is_repo, refreshGitStatus, refreshActiveGitGutter, showToast]
   );
 
-  const handleSaveAllTabs = useCallback(async () => {
+  const handleSaveAllTabs = useCallback(async (): Promise<boolean> => {
     const dirtyTabs = tabsRef.current.filter((t) => t.isDirty && !t.isReadOnly && !t.isBinary);
+    let allSaved = true;
     for (const tab of dirtyTabs) {
-      await handleSaveTab(tab.path);
+      if (!(await handleSaveTab(tab.path))) allSaved = false;
     }
     if (dirtyTabs.length === 0) {
       showToast("info", "所有文件均已保存");
     }
+    return allSaved;
   }, [handleSaveTab, showToast]);
 
-  const handleCloseTab = useCallback((path: string) => {
+  const closeTabNow = useCallback((path: string) => {
     void lspDidClose(path).catch(() => {});
     setTabs((prev) => {
       const idx = prev.findIndex((t) => t.path === path);
@@ -926,7 +944,53 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  const handleCloseAllTabs = useCallback(() => {
+  const handleCloseTab = useCallback(
+    (path: string) => {
+      const tab = tabsRef.current.find((t) => t.path === path);
+      if (tab?.isDirty && !tab.isReadOnly && !tab.isBinary) {
+        setConfirmDialog({
+          title: ct(
+            `要保存对「${tab.name}」的更改吗？`,
+            `Save changes to "${tab.name}"?`
+          ),
+          message: ct(
+            "该文件有未保存的修改，关闭后修改将丢失。",
+            "This file has unsaved changes that will be lost if you close it."
+          ),
+          actions: [
+            {
+              label: ct("取消", "Cancel"),
+              kind: "default",
+              onClick: () => setConfirmDialog(null),
+            },
+            {
+              label: ct("不保存", "Don't Save"),
+              kind: "danger",
+              onClick: () => {
+                setConfirmDialog(null);
+                closeTabNow(path);
+              },
+            },
+            {
+              label: ct("保存", "Save"),
+              kind: "primary",
+              onClick: async () => {
+                if (await handleSaveTab(path)) {
+                  setConfirmDialog(null);
+                  closeTabNow(path);
+                }
+              },
+            },
+          ],
+        });
+        return;
+      }
+      closeTabNow(path);
+    },
+    [closeTabNow, handleSaveTab, ct]
+  );
+
+  const closeAllTabsNow = useCallback(() => {
     for (const t of tabsRef.current) {
       void lspDidClose(t.path).catch(() => {});
     }
@@ -935,8 +999,63 @@ export const App: React.FC = () => {
     setOutline(null);
   }, []);
 
-  const handleCloseWorkspace = useCallback(() => {
-    handleCloseAllTabs();
+  // Guard shared by "close all tabs" and "close workspace": when dirty tabs
+  // exist, ask first; `proceed` runs only after save-all or discard.
+  const guardDirtyTabs = useCallback(
+    (proceed: () => void) => {
+      const dirtyTabs = tabsRef.current.filter(
+        (t) => t.isDirty && !t.isReadOnly && !t.isBinary
+      );
+      if (dirtyTabs.length === 0) {
+        proceed();
+        return;
+      }
+      const names = dirtyTabs.map((t) => t.name).join("、");
+      setConfirmDialog({
+        title: ct(
+          `有 ${dirtyTabs.length} 个文件尚未保存`,
+          `${dirtyTabs.length} file(s) have unsaved changes`
+        ),
+        message: ct(
+          `${names}\n关闭后这些修改将丢失。`,
+          `${names}\nThese changes will be lost if you close them.`
+        ),
+        actions: [
+          {
+            label: ct("取消", "Cancel"),
+            kind: "default",
+            onClick: () => setConfirmDialog(null),
+          },
+          {
+            label: ct("不保存", "Don't Save"),
+            kind: "danger",
+            onClick: () => {
+              setConfirmDialog(null);
+              proceed();
+            },
+          },
+          {
+            label: ct("全部保存", "Save All"),
+            kind: "primary",
+            onClick: async () => {
+              if (await handleSaveAllTabs()) {
+                setConfirmDialog(null);
+                proceed();
+              }
+            },
+          },
+        ],
+      });
+    },
+    [handleSaveAllTabs, ct]
+  );
+
+  const handleCloseAllTabs = useCallback(() => {
+    guardDirtyTabs(closeAllTabsNow);
+  }, [guardDirtyTabs, closeAllTabsNow]);
+
+  const closeWorkspaceNow = useCallback(() => {
+    closeAllTabsNow();
     setWorkspacePath(null);
     setTreeCache({});
     setExpandedDirs(new Set());
@@ -950,7 +1069,37 @@ export const App: React.FC = () => {
     if (hasRestoredSessionRef.current) {
       void saveSessionState(null, [], null, []).catch(() => {});
     }
-  }, [handleCloseAllTabs]);
+  }, [closeAllTabsNow]);
+
+  const handleCloseWorkspace = useCallback(() => {
+    guardDirtyTabs(closeWorkspaceNow);
+  }, [guardDirtyTabs, closeWorkspaceNow]);
+
+  // Closing the window or quitting the app must not silently drop
+  // unsaved changes: intercept both and reuse the dirty-tabs prompt.
+  // Proceeding quits the app (the app has no window-reopen handling,
+  // so leaving a windowless process behind would strand the user).
+  useEffect(() => {
+    const hasDirtyTabs = () =>
+      tabsRef.current.some((t) => t.isDirty && !t.isReadOnly && !t.isBinary);
+    const proceedExit = () => {
+      void confirmExit();
+    };
+    let unlistenClose: (() => void) | null = null;
+    let unlistenExit: (() => void) | null = null;
+    void onWindowCloseRequested((prevent) => {
+      if (!hasDirtyTabs()) return;
+      prevent();
+      guardDirtyTabs(proceedExit);
+    }).then((fn) => (unlistenClose = fn));
+    void onExitRequested(() => {
+      guardDirtyTabs(proceedExit);
+    }).then((fn) => (unlistenExit = fn));
+    return () => {
+      unlistenClose?.();
+      unlistenExit?.();
+    };
+  }, [guardDirtyTabs]);
 
   const handleMarkDirty = useCallback((path: string) => {
     setTabs((prev) => {
@@ -1439,6 +1588,32 @@ export const App: React.FC = () => {
   );
 
   const handleClearRecent = useCallback(() => {
+    setConfirmDialog({
+      title: ct("清除最近打开记录？", "Clear recent history?"),
+      message: ct(
+        "最近打开的项目和文件记录将被清除，此操作无法撤销。",
+        "The list of recently opened projects and files will be cleared. This cannot be undone."
+      ),
+      autoFocusIndex: 0,
+      actions: [
+        {
+          label: ct("取消", "Cancel"),
+          kind: "default",
+          onClick: () => setConfirmDialog(null),
+        },
+        {
+          label: ct("清除", "Clear"),
+          kind: "danger",
+          onClick: () => {
+            setConfirmDialog(null);
+            clearRecentNow();
+          },
+        },
+      ],
+    });
+  }, [ct]);
+
+  const clearRecentNow = useCallback(() => {
     void clearRecentHistory()
       .then((s) => {
         setRecentProjects(s.recent_projects);
@@ -1504,6 +1679,39 @@ export const App: React.FC = () => {
   }, [workspacePath, showToast]);
 
   const handleUninstallPlugin = useCallback(
+    (pluginId: string) => {
+      const plugin = pluginHost
+        .getSnapshot()
+        .plugins.find((pl) => pl.manifest.id === pluginId);
+      const name = plugin?.manifest.name ?? pluginId;
+      setConfirmDialog({
+        title: ct(`卸载插件「${name}」？`, `Uninstall plugin "${name}"?`),
+        message: ct(
+          "插件文件将被删除，此操作无法撤销。",
+          "The plugin files will be deleted. This cannot be undone."
+        ),
+        autoFocusIndex: 0,
+        actions: [
+          {
+            label: ct("取消", "Cancel"),
+            kind: "default",
+            onClick: () => setConfirmDialog(null),
+          },
+          {
+            label: ct("卸载", "Uninstall"),
+            kind: "danger",
+            onClick: () => {
+              setConfirmDialog(null);
+              void uninstallPluginNow(pluginId);
+            },
+          },
+        ],
+      });
+    },
+    [ct]
+  );
+
+  const uninstallPluginNow = useCallback(
     async (pluginId: string) => {
       try {
         await uninstallPlugin(pluginId);
@@ -1747,12 +1955,45 @@ export const App: React.FC = () => {
   );
 
   const handleGitDiscard = useCallback(
+    (filePath: string) => {
+      if (!workspacePath) return;
+      const displayPath = filePath.startsWith(workspacePath)
+        ? filePath.slice(workspacePath.length).replace(/^\//, "")
+        : filePath;
+      setConfirmDialog({
+        title: ct("放弃更改？", "Discard changes?"),
+        message: ct(
+          `「${displayPath}」的未提交修改将被丢弃，恢复为仓库中的版本，此操作无法撤销。`,
+          `Uncommitted changes to "${displayPath}" will be discarded and the file restored from the repository. This cannot be undone.`
+        ),
+        autoFocusIndex: 0,
+        actions: [
+          {
+            label: ct("取消", "Cancel"),
+            kind: "default",
+            onClick: () => setConfirmDialog(null),
+          },
+          {
+            label: ct("放弃更改", "Discard"),
+            kind: "danger",
+            onClick: () => {
+              setConfirmDialog(null);
+              void gitDiscardNow(filePath);
+            },
+          },
+        ],
+      });
+    },
+    [workspacePath, ct]
+  );
+
+  const gitDiscardNow = useCallback(
     async (filePath: string) => {
       if (!workspacePath) return;
       try {
         await gitDiscardFile(workspacePath, filePath);
         await refreshGitStatus(workspacePath);
-        if (activeTabPath === filePath) {
+        if (tabsRef.current.some((t) => t.path === filePath)) {
           const reloaded = await readFileContent(filePath);
           setTabs((prev) =>
             prev.map((t) =>
@@ -1766,7 +2007,9 @@ export const App: React.FC = () => {
                 : t
             )
           );
-          await refreshActiveGitGutter(workspacePath, filePath, true);
+          if (activeTabPath === filePath) {
+            await refreshActiveGitGutter(workspacePath, filePath, true);
+          }
         }
         showToast("info", "已放弃更改");
       } catch (err) {
@@ -1848,19 +2091,56 @@ export const App: React.FC = () => {
   );
 
   const handleDeleteEntry = useCallback(
+    (entry: FileEntry) => {
+      setConfirmDialog({
+        title: entry.is_dir
+          ? ct(`删除文件夹「${entry.name}」？`, `Delete folder "${entry.name}"?`)
+          : ct(`删除文件「${entry.name}」？`, `Delete file "${entry.name}"?`),
+        message: entry.is_dir
+          ? ct(
+              "文件夹及其全部内容将被永久删除，不会进入废纸篓，此操作无法撤销。",
+              "The folder and all its contents will be permanently deleted, bypassing the Trash. This cannot be undone."
+            )
+          : ct(
+              "文件将被永久删除，不会进入废纸篓，此操作无法撤销。",
+              "The file will be permanently deleted, bypassing the Trash. This cannot be undone."
+            ),
+        autoFocusIndex: 0,
+        actions: [
+          {
+            label: ct("取消", "Cancel"),
+            kind: "default",
+            onClick: () => setConfirmDialog(null),
+          },
+          {
+            label: ct("删除", "Delete"),
+            kind: "danger",
+            onClick: () => {
+              setConfirmDialog(null);
+              void deleteEntryNow(entry);
+            },
+          },
+        ],
+      });
+    },
+    [ct]
+  );
+
+  const deleteEntryNow = useCallback(
     async (entry: FileEntry) => {
       try {
         await deleteEntry(entry.path);
         const parent = entry.path.slice(0, entry.path.lastIndexOf("/"));
         if (parent) await loadDirectory(parent);
-        if (!entry.is_dir) handleCloseTab(entry.path);
+        // The file is already gone: close its tab without a save prompt.
+        if (!entry.is_dir) closeTabNow(entry.path);
         void refreshGitStatus(workspacePath);
         showToast("info", `已删除 ${entry.name}`);
       } catch (err) {
         showToast("error", `删除失败：${String(err)}`);
       }
     },
-    [loadDirectory, handleCloseTab, workspacePath, refreshGitStatus, showToast]
+    [loadDirectory, closeTabNow, workspacePath, refreshGitStatus, showToast]
   );
 
   const handleRenameEntry = useCallback(
@@ -2551,6 +2831,11 @@ export const App: React.FC = () => {
         mode={aboutMode}
         lang={settings.language}
         onClose={() => setAboutMode(null)}
+      />
+
+      <ConfirmModal
+        dialog={confirmDialog}
+        onCancel={() => setConfirmDialog(null)}
       />
 
       {toast && (
