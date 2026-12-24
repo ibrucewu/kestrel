@@ -14,6 +14,7 @@ import type {
   GitCommitFile,
   GitCommitSummary,
   GitStatusSummary,
+  ImportCandidate,
   LoadedPlugin,
   LspCompletionItem,
   LspDiagnosticsEvent,
@@ -366,6 +367,20 @@ export function lspHover(
     content,
     line,
     column,
+  });
+}
+
+export function lspResolveImports(
+  workspacePath: string,
+  filePath: string,
+  content: string,
+  symbol: string
+): Promise<ImportCandidate[]> {
+  return invoke<ImportCandidate[]>("lsp_resolve_imports", {
+    workspacePath,
+    filePath,
+    content,
+    symbol,
   });
 }
 

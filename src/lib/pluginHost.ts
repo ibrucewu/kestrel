@@ -500,6 +500,7 @@ export class PluginHost {
             detail: it.detail ?? null,
             insert_text: it.insertText ?? null,
             documentation: it.documentation ?? null,
+            auto_import: null,
           });
         }
       } catch (err) {

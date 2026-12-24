@@ -67,6 +67,7 @@ pub fn run() {
             lsp::lsp_completion,
             lsp::lsp_definition,
             lsp::lsp_hover,
+            lsp::lsp_resolve_imports,
             debugger::debug_start_kotlin,
             debugger::debug_attach_jdwp,
             debugger::debug_set_breakpoints,

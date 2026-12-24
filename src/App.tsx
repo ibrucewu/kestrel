@@ -2412,6 +2412,7 @@ export const App: React.FC = () => {
                 onJumpToLocation={(filePath, line, col) =>
                   void openFileAtLocation(filePath, line, col, false)
                 }
+                onNotify={showToast}
                 liveContentGetterRef={liveContentGetterRef}
               />
             ) : (

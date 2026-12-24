@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   EditorState,
   Compartment,
@@ -51,13 +51,14 @@ import { setDiagnostics, type Diagnostic } from "@codemirror/lint";
 import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
 import type {
   GutterDiffMark,
+  ImportCandidate,
   LspDiagnostic,
   OpenTab,
   PendingEditorOp,
   PendingJump,
   ThemeMode,
 } from "../types/ide";
-import { Lock } from "lucide-react";
+import { Lock, PackagePlus } from "lucide-react";
 import {
   formatVirtualPathHint,
   getLanguageExtension,
@@ -65,7 +66,17 @@ import {
 } from "../lib/kotlinLang";
 import { getEditorThemeExtensions } from "../lib/editorTheme";
 import { pluginHost } from "../lib/pluginHost";
-import { lspCompletion, lspDefinition, lspHover } from "../lib/tauri";
+import {
+  lspCompletion,
+  lspDefinition,
+  lspHover,
+  lspResolveImports,
+} from "../lib/tauri";
+import {
+  computeKotlinImportEdit,
+  extractIdentifierAtPos,
+  isKotlinBuiltinDefaultType,
+} from "../lib/autoImport";
 import {
   analyzeCallArgs,
   isTypePositionContext,
@@ -102,6 +113,7 @@ interface EditorPaneProps {
   onJumpConsumed: () => void;
   onEditorOpConsumed: () => void;
   onJumpToLocation: (path: string, line: number, col: number) => void;
+  onNotify?: (kind: "info" | "success" | "error", text: string) => void;
   liveContentGetterRef?: React.MutableRefObject<((path: string) => string | null) | null>;
 }
 
@@ -718,8 +730,19 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   onJumpConsumed,
   onEditorOpConsumed,
   onJumpToLocation,
+  onNotify,
   liveContentGetterRef,
 }) => {
+  const [importHint, setImportHint] = useState<{
+    symbol: string;
+    candidates: ImportCandidate[];
+  } | null>(null);
+  const [importPicker, setImportPicker] = useState<{
+    symbol: string;
+    candidates: ImportCandidate[];
+    selectedIdx: number;
+  } | null>(null);
+
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const stateCacheRef = useRef<Map<string, EditorState>>(new Map());
@@ -730,6 +753,8 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   const workspaceRef = useRef<string | null>(workspacePath);
   const contentTimerRef = useRef<number | null>(null);
   const cursorTimerRef = useRef<number | null>(null);
+  const importHintTimerRef = useRef<number | null>(null);
+  const importCheckSeqRef = useRef(0);
   const pendingContentPathRef = useRef<string | null>(null);
   const pendingCursorRef = useRef<{ path: string; line: number; col: number } | null>(null);
   const callbacksRef = useRef({
@@ -739,6 +764,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     onSave,
     onJumpToLocation,
     onToggleBreakpoint,
+    onNotify,
   });
 
   callbacksRef.current = {
@@ -748,10 +774,56 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     onSave,
     onJumpToLocation,
     onToggleBreakpoint,
+    onNotify,
   };
   activePathRef.current = tab.path;
   activeExtRef.current = tab.extension;
   workspaceRef.current = workspacePath;
+
+  const applyImportFqcn = (view: EditorView, fqcn: string): boolean => {
+    const edit = computeKotlinImportEdit(view.state.doc.toString(), fqcn);
+    if (!edit) return false;
+    const sel = view.state.selection.main;
+    const delta = edit.insert.length - (edit.to - edit.from);
+    const mapPos = (pos: number) => (pos >= edit.from ? pos + delta : pos);
+    view.dispatch({
+      changes: edit,
+      selection: { anchor: mapPos(sel.anchor), head: mapPos(sel.head) },
+    });
+    setImportHint(null);
+    setImportPicker(null);
+    callbacksRef.current.onNotify?.("success", `已自动导入 ${fqcn}`);
+    view.focus();
+    return true;
+  };
+
+  const triggerQuickImport = async (view: EditorView) => {
+    if (!isKotlinFile(activeExtRef.current)) return;
+    const sel = view.state.selection.main;
+    const lineInfo = view.state.doc.lineAt(sel.head);
+    const sym = extractIdentifierAtPos(lineInfo.text, sel.head - lineInfo.from);
+    if (!sym) {
+      callbacksRef.current.onNotify?.("info", "请将光标放在需要导包的类名或符号上");
+      return;
+    }
+    try {
+      const cands = await lspResolveImports(
+        workspaceRef.current ?? "",
+        activePathRef.current,
+        view.state.doc.toString(),
+        sym
+      );
+      if (cands.length === 0) {
+        callbacksRef.current.onNotify?.("info", `${sym} 无需导包或未找到候选包`);
+      } else if (cands.length === 1) {
+        applyImportFqcn(view, cands[0].fqcn);
+      } else {
+        setImportPicker({ symbol: sym, candidates: cands, selectedIdx: 0 });
+      }
+    } catch {
+      // ignore
+    }
+  };
 
   const flushPendingContent = () => {
     if (contentTimerRef.current !== null) {
@@ -868,8 +940,9 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
               !hasCustomSnippet &&
               parsedParams !== null &&
               (isCallableKind || (isClassCtor && parsedParams.length > 0));
+            const autoImportFqcn = item.auto_import ?? null;
 
-            if (!shouldAutoParen) {
+            if (!shouldAutoParen && !autoImportFqcn) {
               return {
                 label: item.label,
                 type: item.kind,
@@ -885,6 +958,41 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
               detail: item.detail ?? undefined,
               info: item.documentation ?? undefined,
               apply: (view: EditorView, _completion, from: number, to: number) => {
+                const docTextNow = view.state.doc.toString();
+                const rawImportEdit = autoImportFqcn
+                  ? computeKotlinImportEdit(docTextNow, autoImportFqcn)
+                  : null;
+                const importEdit =
+                  rawImportEdit && rawImportEdit.to <= from ? rawImportEdit : null;
+                const importDelta = importEdit
+                  ? importEdit.insert.length - (importEdit.to - importEdit.from)
+                  : 0;
+
+                const makeChanges = (insert: string) =>
+                  importEdit
+                    ? [importEdit, { from, to, insert }]
+                    : { from, to, insert };
+
+                const notifyImported = () => {
+                  if (importEdit && autoImportFqcn) {
+                    callbacksRef.current.onNotify?.(
+                      "info",
+                      `已自动导入 ${autoImportFqcn}`
+                    );
+                  }
+                };
+
+                // Simple auto-import without auto-parens (non-callable or snippet)
+                if (!shouldAutoParen) {
+                  const insert = item.insert_text ?? item.label;
+                  view.dispatch({
+                    changes: makeChanges(insert),
+                    selection: { anchor: from + insert.length + importDelta },
+                  });
+                  notifyImported();
+                  return;
+                }
+
                 const lineAtFrom = view.state.doc.lineAt(from);
                 const textBeforeFrom = lineAtFrom.text.slice(
                   0,
@@ -898,34 +1006,37 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
                   nextChar === "("
                 ) {
                   view.dispatch({
-                    changes: { from, to, insert: item.label },
-                    selection: { anchor: from + item.label.length },
+                    changes: makeChanges(item.label),
+                    selection: { anchor: from + item.label.length + importDelta },
                   });
+                  notifyImported();
                   return;
                 }
 
                 const insert = `${item.label}()`;
-                const openParenPos = from + item.label.length;
+                const openParenPos = from + item.label.length + importDelta;
                 const closeParenPos = openParenPos + 1;
 
-                if (parsedParams.length === 0) {
+                if (parsedParams!.length === 0) {
                   view.dispatch({
-                    changes: { from, to, insert },
+                    changes: makeChanges(insert),
                     selection: { anchor: closeParenPos + 1 },
                     effects: clearParamHintEffect.of(null),
                   });
+                  notifyImported();
                   return;
                 }
 
                 view.dispatch({
-                  changes: { from, to, insert },
+                  changes: makeChanges(insert),
                   selection: { anchor: openParenPos + 1 },
                   effects: setParamHintEffect.of({
                     openParenPos,
                     closeParenPos,
-                    params: parsedParams,
+                    params: parsedParams!,
                   }),
                 });
+                notifyImported();
               },
             };
           }),
@@ -1034,6 +1145,54 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
             callbacksRef.current.onCursorChange(c.path, c.line, c.col);
           }
         }, 80);
+
+        // Passive auto-import hint pill for unimported UpperCase identifiers
+        if (importHintTimerRef.current !== null) {
+          window.clearTimeout(importHintTimerRef.current);
+          importHintTimerRef.current = null;
+        }
+        const trimmedLine = line.text.trim();
+        const skipLine =
+          trimmedLine.startsWith("package ") ||
+          trimmedLine.startsWith("import ") ||
+          trimmedLine.startsWith("//") ||
+          trimmedLine.startsWith("/*") ||
+          trimmedLine.startsWith("*");
+        const symAtCursor =
+          !target.isReadOnly && isKt && !skipLine && update.state.selection.main.empty
+            ? extractIdentifierAtPos(line.text, pos - line.from)
+            : null;
+        if (
+          symAtCursor &&
+          symAtCursor.length >= 2 &&
+          /^[A-Z]/.test(symAtCursor) &&
+          !isKotlinBuiltinDefaultType(symAtCursor)
+        ) {
+          const seq = ++importCheckSeqRef.current;
+          importHintTimerRef.current = window.setTimeout(() => {
+            importHintTimerRef.current = null;
+            const liveView = viewRef.current;
+            if (!liveView) return;
+            void lspResolveImports(
+              workspaceRef.current ?? "",
+              currentPath,
+              liveView.state.doc.toString(),
+              symAtCursor
+            )
+              .then((cands) => {
+                if (seq !== importCheckSeqRef.current) return;
+                if (cands.length > 0) {
+                  setImportHint({ symbol: symAtCursor, candidates: cands });
+                } else {
+                  setImportHint(null);
+                }
+              })
+              .catch(() => {});
+          }, 350);
+        } else {
+          importCheckSeqRef.current++;
+          setImportHint(null);
+        }
       }
     });
 
@@ -1086,6 +1245,14 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
         cmdClickDefHandler,
         Prec.high(
           keymap.of([
+            {
+              key: "Alt-Enter",
+              run: (view) => {
+                if (!isKt || target.isReadOnly) return false;
+                void triggerQuickImport(view);
+                return true;
+              },
+            },
             {
               key: "Tab",
               run: (view) =>
@@ -1159,6 +1326,9 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       if (cursorTimerRef.current !== null) {
         window.clearTimeout(cursorTimerRef.current);
       }
+      if (importHintTimerRef.current !== null) {
+        window.clearTimeout(importHintTimerRef.current);
+      }
       if (liveContentGetterRef) {
         liveContentGetterRef.current = null;
       }
@@ -1172,6 +1342,8 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   // Switch EditorState smoothly when active tab changes
   useEffect(() => {
     flushPendingContent();
+    setImportHint(null);
+    setImportPicker(null);
     const view = viewRef.current;
     if (!view) return;
 
@@ -1377,11 +1549,161 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
           </span>
         </div>
       )}
-      <div
-        ref={containerRef}
-        className="flex-1 min-h-0 w-full overflow-hidden"
-        style={{ backgroundColor: "var(--bg-editor)" }}
-      />
+      <div className="relative flex-1 min-h-0 w-full overflow-hidden">
+        <div
+          ref={containerRef}
+          className="w-full h-full overflow-hidden"
+          style={{ backgroundColor: "var(--bg-editor)" }}
+        />
+
+        {importHint && !importPicker && !tab.isReadOnly && (
+          <button
+            type="button"
+            onClick={() => {
+              const view = viewRef.current;
+              if (!view) return;
+              if (importHint.candidates.length === 1) {
+                applyImportFqcn(view, importHint.candidates[0].fqcn);
+              } else {
+                setImportPicker({
+                  symbol: importHint.symbol,
+                  candidates: importHint.candidates,
+                  selectedIdx: 0,
+                });
+              }
+            }}
+            className="select-none-ui absolute top-2.5 right-4 z-20 flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer transition-opacity hover:opacity-95 animate-fade-in"
+            style={{
+              backgroundColor: "var(--bg-surface)",
+              color: "var(--text-primary)",
+              border: "1px solid var(--border-strong)",
+              boxShadow: "var(--shadow-popover)",
+            }}
+          >
+            <PackagePlus size={12} style={{ color: "var(--accent-soft)" }} />
+            <span className="font-mono-code">
+              {importHint.candidates.length === 1
+                ? `导入 ${importHint.candidates[0].fqcn}`
+                : `导入 ${importHint.symbol} (${importHint.candidates.length} 个候选)`}
+            </span>
+            <kbd
+              className="text-[9.5px] font-mono-code px-1 rounded"
+              style={{
+                backgroundColor: "var(--bg-editor)",
+                color: "var(--text-muted)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              ⌥↩
+            </kbd>
+          </button>
+        )}
+
+        {importPicker && (
+          <div
+            className="absolute top-10 left-1/2 -translate-x-1/2 z-30 w-[440px] max-w-[92%] rounded-xl overflow-hidden animate-fade-in"
+            style={{
+              backgroundColor: "var(--bg-surface)",
+              border: "1px solid var(--border-strong)",
+              boxShadow: "var(--shadow-popover)",
+            }}
+            tabIndex={-1}
+            ref={(el) => el?.focus()}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setImportPicker(null);
+                viewRef.current?.focus();
+              } else if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setImportPicker((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        selectedIdx: (prev.selectedIdx + 1) % prev.candidates.length,
+                      }
+                    : null
+                );
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setImportPicker((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        selectedIdx:
+                          (prev.selectedIdx - 1 + prev.candidates.length) %
+                          prev.candidates.length,
+                      }
+                    : null
+                );
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                const chosen = importPicker.candidates[importPicker.selectedIdx];
+                if (chosen && viewRef.current) {
+                  applyImportFqcn(viewRef.current, chosen.fqcn);
+                }
+              }
+            }}
+            onBlur={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setImportPicker(null);
+              }
+            }}
+          >
+            <div
+              className="px-3 py-1.5 text-[11px] font-medium flex items-center justify-between"
+              style={{
+                borderBottom: "1px solid var(--border-subtle)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              <span>选择要导入的包：{importPicker.symbol}</span>
+              <span className="font-mono-code text-[10px]" style={{ color: "var(--text-muted)" }}>
+                ↑↓ / Enter / Esc
+              </span>
+            </div>
+            <div className="max-h-[220px] overflow-y-auto p-1">
+              {importPicker.candidates.map((cand, idx) => (
+                <button
+                  key={cand.fqcn}
+                  type="button"
+                  onMouseEnter={() =>
+                    setImportPicker((prev) =>
+                      prev ? { ...prev, selectedIdx: idx } : null
+                    )
+                  }
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    if (viewRef.current) {
+                      applyImportFqcn(viewRef.current, cand.fqcn);
+                    }
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left cursor-pointer"
+                  style={{
+                    backgroundColor:
+                      idx === importPicker.selectedIdx
+                        ? "var(--bg-active)"
+                        : "transparent",
+                  }}
+                >
+                  <span
+                    className="font-mono-code text-[12px] truncate"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {cand.fqcn}
+                  </span>
+                  <span
+                    className="text-[10px] shrink-0"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    {cand.source_label}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 };

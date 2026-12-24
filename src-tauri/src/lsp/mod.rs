@@ -33,6 +33,16 @@ pub struct LspCompletionItem {
     pub detail: Option<String>,
     pub insert_text: Option<String>,
     pub documentation: Option<String>,
+    pub auto_import: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportCandidate {
+    pub symbol: String,
+    pub fqcn: String,
+    pub package_name: String,
+    pub kind: String,
+    pub source_label: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -822,6 +832,27 @@ pub fn lsp_did_close(state: State<'_, LspManager>, file_path: String) -> Result<
     Ok(())
 }
 
+fn extract_auto_import_from_lsp_item(item: &Value) -> Option<String> {
+    let edits = item.get("additionalTextEdits")?.as_array()?;
+    for edit in edits {
+        let new_text = edit.get("newText").and_then(Value::as_str)?;
+        for line in new_text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("import ") {
+                let fqcn = rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(';');
+                if fqcn.contains('.') && !fqcn.ends_with(".*") {
+                    return Some(fqcn.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 #[tauri::command]
 pub async fn lsp_completion(
     state: State<'_, LspManager>,
@@ -898,6 +929,7 @@ pub async fn lsp_completion(
                                     documentation: item
                                         .get("documentation")
                                         .and_then(extract_hover_text),
+                                    auto_import: extract_auto_import_from_lsp_item(item),
                                 })
                             })
                             .take(120)
@@ -1046,6 +1078,25 @@ pub async fn lsp_hover(
     })
     .await
     .map_err(|e| AppError::ParseError(format!("LSP 悬停线程异常: {e}")))?
+}
+
+#[tauri::command]
+pub async fn lsp_resolve_imports(
+    workspace_path: String,
+    file_path: String,
+    content: String,
+    symbol: String,
+) -> Result<Vec<ImportCandidate>, AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(fallback::resolve_import_candidates(
+            &workspace_path,
+            &file_path,
+            &content,
+            &symbol,
+        ))
+    })
+    .await
+    .map_err(|e| AppError::ParseError(format!("自动导包解析线程异常: {e}")))?
 }
 
 #[cfg(test)]

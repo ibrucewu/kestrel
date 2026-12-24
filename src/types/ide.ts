@@ -229,6 +229,15 @@ export interface LspCompletionItem {
   detail: string | null;
   insert_text: string | null;
   documentation: string | null;
+  auto_import?: string | null;
+}
+
+export interface ImportCandidate {
+  symbol: string;
+  fqcn: string;
+  package_name: string;
+  kind: string;
+  source_label: string;
 }
 
 export interface LspLocation {

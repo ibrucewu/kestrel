@@ -7,8 +7,306 @@ use std::time::{Duration, Instant, SystemTime};
 use ignore::WalkBuilder;
 
 use crate::lsp::libraries;
-use crate::lsp::{LspCompletionItem, LspHover, LspLocation};
+use crate::lsp::{ImportCandidate, LspCompletionItem, LspHover, LspLocation};
 use crate::syntax::{self, DocumentSymbol, SymbolKind};
+
+/// Curated high-frequency JVM / Kotlin auto-import catalog: (symbol, fqcn, kind, source_label)
+const AUTO_IMPORT_CATALOG: &[(&str, &str, &str, &str)] = &[
+    // java.util collections & helpers
+    ("List", "java.util.List", "interface", "JDK · java.util"),
+    ("ArrayList", "java.util.ArrayList", "class", "JDK · java.util"),
+    ("LinkedList", "java.util.LinkedList", "class", "JDK · java.util"),
+    ("Map", "java.util.Map", "interface", "JDK · java.util"),
+    ("HashMap", "java.util.HashMap", "class", "JDK · java.util"),
+    ("LinkedHashMap", "java.util.LinkedHashMap", "class", "JDK · java.util"),
+    ("TreeMap", "java.util.TreeMap", "class", "JDK · java.util"),
+    ("Set", "java.util.Set", "interface", "JDK · java.util"),
+    ("HashSet", "java.util.HashSet", "class", "JDK · java.util"),
+    ("LinkedHashSet", "java.util.LinkedHashSet", "class", "JDK · java.util"),
+    ("TreeSet", "java.util.TreeSet", "class", "JDK · java.util"),
+    ("Queue", "java.util.Queue", "interface", "JDK · java.util"),
+    ("Deque", "java.util.Deque", "interface", "JDK · java.util"),
+    ("ArrayDeque", "java.util.ArrayDeque", "class", "JDK · java.util"),
+    ("PriorityQueue", "java.util.PriorityQueue", "class", "JDK · java.util"),
+    ("Collections", "java.util.Collections", "class", "JDK · java.util"),
+    ("Arrays", "java.util.Arrays", "class", "JDK · java.util"),
+    ("Objects", "java.util.Objects", "class", "JDK · java.util"),
+    ("Optional", "java.util.Optional", "class", "JDK · java.util"),
+    ("UUID", "java.util.UUID", "class", "JDK · java.util"),
+    ("Date", "java.util.Date", "class", "JDK · java.util"),
+    ("Calendar", "java.util.Calendar", "class", "JDK · java.util"),
+    ("Locale", "java.util.Locale", "class", "JDK · java.util"),
+    ("Properties", "java.util.Properties", "class", "JDK · java.util"),
+    ("Scanner", "java.util.Scanner", "class", "JDK · java.util"),
+    ("Base64", "java.util.Base64", "class", "JDK · java.util"),
+    ("Random", "java.util.Random", "class", "JDK · java.util"),
+    ("Timer", "java.util.Timer", "class", "JDK · java.util"),
+    ("TimerTask", "java.util.TimerTask", "class", "JDK · java.util"),
+    ("StringJoiner", "java.util.StringJoiner", "class", "JDK · java.util"),
+    ("BitSet", "java.util.BitSet", "class", "JDK · java.util"),
+    ("EnumMap", "java.util.EnumMap", "class", "JDK · java.util"),
+    ("EnumSet", "java.util.EnumSet", "class", "JDK · java.util"),
+    // java.util.concurrent
+    ("ConcurrentHashMap", "java.util.concurrent.ConcurrentHashMap", "class", "JDK · java.util.concurrent"),
+    ("CopyOnWriteArrayList", "java.util.concurrent.CopyOnWriteArrayList", "class", "JDK · java.util.concurrent"),
+    ("CompletableFuture", "java.util.concurrent.CompletableFuture", "class", "JDK · java.util.concurrent"),
+    ("Executors", "java.util.concurrent.Executors", "class", "JDK · java.util.concurrent"),
+    ("ExecutorService", "java.util.concurrent.ExecutorService", "interface", "JDK · java.util.concurrent"),
+    ("CountDownLatch", "java.util.concurrent.CountDownLatch", "class", "JDK · java.util.concurrent"),
+    ("Semaphore", "java.util.concurrent.Semaphore", "class", "JDK · java.util.concurrent"),
+    ("TimeUnit", "java.util.concurrent.TimeUnit", "enum", "JDK · java.util.concurrent"),
+    ("AtomicInteger", "java.util.concurrent.atomic.AtomicInteger", "class", "JDK · atomic"),
+    ("AtomicLong", "java.util.concurrent.atomic.AtomicLong", "class", "JDK · atomic"),
+    ("AtomicBoolean", "java.util.concurrent.atomic.AtomicBoolean", "class", "JDK · atomic"),
+    ("AtomicReference", "java.util.concurrent.atomic.AtomicReference", "class", "JDK · atomic"),
+    ("ReentrantLock", "java.util.concurrent.locks.ReentrantLock", "class", "JDK · locks"),
+    // java.time
+    ("LocalDate", "java.time.LocalDate", "class", "JDK · java.time"),
+    ("LocalTime", "java.time.LocalTime", "class", "JDK · java.time"),
+    ("LocalDateTime", "java.time.LocalDateTime", "class", "JDK · java.time"),
+    ("ZonedDateTime", "java.time.ZonedDateTime", "class", "JDK · java.time"),
+    ("OffsetDateTime", "java.time.OffsetDateTime", "class", "JDK · java.time"),
+    ("Instant", "java.time.Instant", "class", "JDK · java.time"),
+    ("Duration", "java.time.Duration", "class", "JDK · java.time"),
+    ("Period", "java.time.Period", "class", "JDK · java.time"),
+    ("ZoneId", "java.time.ZoneId", "class", "JDK · java.time"),
+    ("DateTimeFormatter", "java.time.format.DateTimeFormatter", "class", "JDK · java.time.format"),
+    // java.io & java.nio
+    ("File", "java.io.File", "class", "JDK · java.io"),
+    ("InputStream", "java.io.InputStream", "class", "JDK · java.io"),
+    ("OutputStream", "java.io.OutputStream", "class", "JDK · java.io"),
+    ("FileInputStream", "java.io.FileInputStream", "class", "JDK · java.io"),
+    ("FileOutputStream", "java.io.FileOutputStream", "class", "JDK · java.io"),
+    ("ByteArrayInputStream", "java.io.ByteArrayInputStream", "class", "JDK · java.io"),
+    ("ByteArrayOutputStream", "java.io.ByteArrayOutputStream", "class", "JDK · java.io"),
+    ("BufferedReader", "java.io.BufferedReader", "class", "JDK · java.io"),
+    ("BufferedWriter", "java.io.BufferedWriter", "class", "JDK · java.io"),
+    ("InputStreamReader", "java.io.InputStreamReader", "class", "JDK · java.io"),
+    ("OutputStreamWriter", "java.io.OutputStreamWriter", "class", "JDK · java.io"),
+    ("PrintWriter", "java.io.PrintWriter", "class", "JDK · java.io"),
+    ("IOException", "java.io.IOException", "class", "JDK · java.io"),
+    ("Serializable", "java.io.Serializable", "interface", "JDK · java.io"),
+    ("Closeable", "java.io.Closeable", "interface", "JDK · java.io"),
+    ("Path", "java.nio.file.Path", "interface", "JDK · java.nio.file"),
+    ("Paths", "java.nio.file.Paths", "class", "JDK · java.nio.file"),
+    ("Files", "java.nio.file.Files", "class", "JDK · java.nio.file"),
+    ("StandardOpenOption", "java.nio.file.StandardOpenOption", "enum", "JDK · java.nio.file"),
+    ("Charset", "java.nio.charset.Charset", "class", "JDK · java.nio.charset"),
+    ("StandardCharsets", "java.nio.charset.StandardCharsets", "class", "JDK · java.nio.charset"),
+    ("ByteBuffer", "java.nio.ByteBuffer", "class", "JDK · java.nio"),
+    // java.math / java.net / java.util.regex
+    ("BigDecimal", "java.math.BigDecimal", "class", "JDK · java.math"),
+    ("BigInteger", "java.math.BigInteger", "class", "JDK · java.math"),
+    ("RoundingMode", "java.math.RoundingMode", "enum", "JDK · java.math"),
+    ("URI", "java.net.URI", "class", "JDK · java.net"),
+    ("URL", "java.net.URL", "class", "JDK · java.net"),
+    ("URLEncoder", "java.net.URLEncoder", "class", "JDK · java.net"),
+    ("URLDecoder", "java.net.URLDecoder", "class", "JDK · java.net"),
+    ("HttpClient", "java.net.http.HttpClient", "class", "JDK · java.net.http"),
+    ("HttpRequest", "java.net.http.HttpRequest", "class", "JDK · java.net.http"),
+    ("HttpResponse", "java.net.http.HttpResponse", "interface", "JDK · java.net.http"),
+    ("Pattern", "java.util.regex.Pattern", "class", "JDK · java.util.regex"),
+    ("Matcher", "java.util.regex.Matcher", "class", "JDK · java.util.regex"),
+    // Kotlin stdlib (non-default imports)
+    ("thread", "kotlin.concurrent.thread", "function", "kotlin.concurrent"),
+    ("measureTimeMillis", "kotlin.system.measureTimeMillis", "function", "kotlin.system"),
+    ("measureNanoTime", "kotlin.system.measureNanoTime", "function", "kotlin.system"),
+    ("exitProcess", "kotlin.system.exitProcess", "function", "kotlin.system"),
+    ("Random", "kotlin.random.Random", "class", "kotlin.random"),
+    ("Duration", "kotlin.time.Duration", "class", "kotlin.time"),
+    ("DurationUnit", "kotlin.time.DurationUnit", "enum", "kotlin.time"),
+    ("measureTime", "kotlin.time.measureTime", "function", "kotlin.time"),
+    ("max", "kotlin.math.max", "function", "kotlin.math"),
+    ("min", "kotlin.math.min", "function", "kotlin.math"),
+    ("abs", "kotlin.math.abs", "function", "kotlin.math"),
+    ("sqrt", "kotlin.math.sqrt", "function", "kotlin.math"),
+    ("pow", "kotlin.math.pow", "function", "kotlin.math"),
+    ("roundToInt", "kotlin.math.roundToInt", "function", "kotlin.math"),
+    ("ceil", "kotlin.math.ceil", "function", "kotlin.math"),
+    ("floor", "kotlin.math.floor", "function", "kotlin.math"),
+    ("ReadOnlyProperty", "kotlin.properties.ReadOnlyProperty", "interface", "kotlin.properties"),
+    ("Delegates", "kotlin.properties.Delegates", "class", "kotlin.properties"),
+    ("KClass", "kotlin.reflect.KClass", "interface", "kotlin.reflect"),
+    ("KProperty", "kotlin.reflect.KProperty", "interface", "kotlin.reflect"),
+    ("WeakReference", "java.lang.ref.WeakReference", "class", "JDK · java.lang.ref"),
+];
+
+static JDK_CLASS_INDEX: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
+
+fn jdk_class_index() -> &'static HashMap<String, Vec<String>> {
+    JDK_CLASS_INDEX.get_or_init(|| {
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        let Some(src_zip) = libraries::find_jdk_src_zip() else {
+            return map;
+        };
+        let Ok(file) = fs::File::open(&src_zip) else {
+            return map;
+        };
+        let Ok(mut archive) = zip::ZipArchive::new(file) else {
+            return map;
+        };
+        for i in 0..archive.len() {
+            let Ok(entry) = archive.by_index(i) else {
+                continue;
+            };
+            let name = entry.name().to_string();
+            drop(entry);
+            if !name.ends_with(".java") {
+                continue;
+            }
+            // Entry format in JDK 9+: `<module>/java/util/List.java`
+            let rel = match name.split_once('/') {
+                Some((_, r)) => r,
+                None => &name,
+            };
+            if !(rel.starts_with("java/") || rel.starts_with("javax/")) {
+                continue;
+            }
+            let without_ext = &rel[..rel.len() - 5];
+            let Some((_, class_name)) = without_ext.rsplit_once('/') else {
+                continue;
+            };
+            if class_name.is_empty()
+                || class_name == "package-info"
+                || class_name == "module-info"
+                || !class_name.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
+            {
+                continue;
+            }
+            let fqcn = without_ext.replace('/', ".");
+            if fqcn.starts_with("java.lang.") && fqcn.matches('.').count() == 2 {
+                // `java.lang.*` is auto-imported by Kotlin/JVM
+                continue;
+            }
+            let list = map.entry(class_name.to_string()).or_default();
+            if !list.contains(&fqcn) {
+                list.push(fqcn);
+            }
+        }
+        for list in map.values_mut() {
+            list.sort();
+        }
+        map
+    })
+}
+
+fn extract_package_name(source: &str) -> Option<String> {
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') || trimmed.starts_with("@file:") {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("package ") {
+            let pkg = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(';');
+            if !pkg.is_empty() {
+                return Some(pkg.to_string());
+            }
+        }
+        if trimmed.starts_with("import ") || trimmed.starts_with("class ") || trimmed.starts_with("fun ") {
+            break;
+        }
+    }
+    None
+}
+
+fn is_already_imported(source: &str, fqcn: &str) -> bool {
+    let pkg = fqcn.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+    if !pkg.is_empty() {
+        if let Some(file_pkg) = extract_package_name(source) {
+            if file_pkg == pkg {
+                return true;
+            }
+        }
+    }
+    let exact = format!("import {fqcn}");
+    let wildcard = if pkg.is_empty() {
+        String::new()
+    } else {
+        format!("import {pkg}.*")
+    };
+    for line in source.lines() {
+        let trimmed = line.trim().trim_end_matches(';');
+        if trimmed == exact || trimmed.starts_with(&format!("{exact} as ")) {
+            return true;
+        }
+        if !wildcard.is_empty() && trimmed == wildcard {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve all unimported candidates for a symbol name (workspace classes, curated stdlib/JDK, full JDK src.zip).
+pub fn resolve_import_candidates(
+    workspace_path: &str,
+    current_file: &str,
+    source: &str,
+    symbol: &str,
+) -> Vec<ImportCandidate> {
+    let sym = symbol.trim();
+    if sym.is_empty() {
+        return Vec::new();
+    }
+
+    let mut seen_fqcn = HashSet::new();
+    let mut out = Vec::new();
+
+    let mut push_cand = |fqcn: String, kind: &str, source_label: String| {
+        if fqcn.is_empty() || !fqcn.contains('.') {
+            return;
+        }
+        if is_already_imported(source, &fqcn) || !seen_fqcn.insert(fqcn.clone()) {
+            return;
+        }
+        let package_name = fqcn
+            .rsplit_once('.')
+            .map(|(p, _)| p.to_string())
+            .unwrap_or_default();
+        out.push(ImportCandidate {
+            symbol: sym.to_string(),
+            fqcn,
+            package_name,
+            kind: kind.to_string(),
+            source_label,
+        });
+    };
+
+    // 1. Workspace cross-package top-level symbols
+    if !workspace_path.is_empty() {
+        for file_idx in get_workspace_cached_files(workspace_path, current_file) {
+            if let Some(ref pkg) = file_idx.package_name {
+                for s in &file_idx.top_symbols {
+                    if s.is_top_level && s.name == sym {
+                        let fqcn = format!("{pkg}.{}", s.name);
+                        push_cand(fqcn, s.kind, format!("项目 · {pkg}"));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Curated high-frequency JDK / Kotlin catalog
+    for (name, fqcn, kind, src_label) in AUTO_IMPORT_CATALOG {
+        if *name == sym {
+            push_cand((*fqcn).to_string(), kind, (*src_label).to_string());
+        }
+    }
+
+    // 3. Full JDK src.zip index
+    if let Some(fqcns) = jdk_class_index().get(sym) {
+        for fqcn in fqcns {
+            let pkg = fqcn.rsplit_once('.').map(|(p, _)| p).unwrap_or("JDK");
+            push_cand(fqcn.clone(), "class", format!("JDK · {pkg}"));
+        }
+    }
+
+    out.truncate(16);
+    out
+}
 
 const KOTLIN_KEYWORDS: &[&str] = &[
     "fun", "val", "var", "class", "data", "sealed", "interface", "object",
@@ -1765,6 +2063,7 @@ struct CachedTopSymbol {
     name: String,
     kind: &'static str,
     detail: String,
+    is_top_level: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1786,6 +2085,7 @@ struct CachedFileIndex {
     path: String,
     #[allow(dead_code)]
     file_name: String,
+    package_name: Option<String>,
     mtime: Option<SystemTime>,
     file_len: u64,
     raw_source: String,
@@ -1816,8 +2116,15 @@ fn build_cached_file_index(path: &Path, mtime: Option<SystemTime>, file_len: u64
 
     let mut top_symbols = Vec::new();
     let mut classes: HashMap<String, CachedClassInfo> = HashMap::new();
+    let package_name = extract_package_name(&raw_source);
 
     if let Ok(parsed) = syntax::parse_kotlin_outline_sync(&raw_source) {
+        let top_level_names: HashSet<String> = parsed
+            .symbols
+            .iter()
+            .filter(|s| s.kind != SymbolKind::Package && !s.name.starts_with('<'))
+            .map(|s| s.name.clone())
+            .collect();
         let mut flat = Vec::new();
         flatten_symbols(&parsed.symbols, &mut flat);
 
@@ -1834,10 +2141,12 @@ fn build_cached_file_index(path: &Path, mtime: Option<SystemTime>, file_len: u64
             } else {
                 sym.detail.clone().unwrap_or_else(|| file_name.clone())
             };
+            let is_top_level = top_level_names.contains(&sym.name);
             top_symbols.push(CachedTopSymbol {
                 name: sym.name.clone(),
                 kind: kind_to_str(sym.kind),
                 detail,
+                is_top_level,
             });
 
             if matches!(
@@ -1892,6 +2201,7 @@ fn build_cached_file_index(path: &Path, mtime: Option<SystemTime>, file_len: u64
     Some(Arc::new(CachedFileIndex {
         path: path_str,
         file_name,
+        package_name,
         mtime,
         file_len,
         raw_source,
@@ -2641,15 +2951,15 @@ pub fn fallback_completion(
     line: usize,
     col: usize,
 ) -> Vec<LspCompletionItem> {
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<(String, Option<String>)> = HashSet::new();
     let mut ranked: Vec<(u8, usize, LspCompletionItem)> = Vec::new();
     let mut order_seq = 0usize;
 
-    let mut push_ranked = |label: String, kind: &str, detail: Option<String>, prefix_lower: &str, priority_boost: u8| {
+    let mut push_ranked_imp = |label: String, kind: &str, detail: Option<String>, auto_import: Option<String>, prefix_lower: &str, priority_boost: u8| {
         let Some(score) = matches_prefix(&label, prefix_lower) else {
             return;
         };
-        if seen.insert(label.clone()) {
+        if seen.insert((label.clone(), auto_import.clone())) {
             let seq = order_seq;
             order_seq += 1;
             ranked.push((
@@ -2661,9 +2971,14 @@ pub fn fallback_completion(
                     detail,
                     insert_text: None,
                     documentation: None,
+                    auto_import,
                 },
             ));
         }
+    };
+
+    let mut push_ranked = |label: String, kind: &str, detail: Option<String>, prefix_lower: &str, priority_boost: u8| {
+        push_ranked_imp(label, kind, detail, None, prefix_lower, priority_boost);
     };
 
     // Dot-member completion (`"hello".`, `runner.`, `tasks.`, `task.title.`, `TaskRegistry.`, `Priority.`)
@@ -2840,10 +3155,25 @@ pub fn fallback_completion(
     if !workspace_path.is_empty() {
         for file_idx in get_workspace_cached_files(workspace_path, current_file) {
             for sym in &file_idx.top_symbols {
-                push_ranked(
+                let (detail, auto_import) = if sym.is_top_level {
+                    if let Some(ref pkg) = file_idx.package_name {
+                        let fqcn = format!("{pkg}.{}", sym.name);
+                        if !is_already_imported(source, &fqcn) {
+                            (format!("{pkg} · {}", sym.detail), Some(fqcn))
+                        } else {
+                            (sym.detail.clone(), None)
+                        }
+                    } else {
+                        (sym.detail.clone(), None)
+                    }
+                } else {
+                    (sym.detail.clone(), None)
+                };
+                push_ranked_imp(
                     sym.name.clone(),
                     sym.kind,
-                    Some(sym.detail.clone()),
+                    Some(detail),
+                    auto_import,
                     &prefix_lower,
                     0,
                 );
@@ -2851,11 +3181,57 @@ pub fn fallback_completion(
         }
     }
 
+    // Curated high-frequency JDK / Kotlin auto-import suggestions (e.g. `List`, `File`, `LocalDateTime`)
+    for (name, fqcn, kind, src_label) in AUTO_IMPORT_CATALOG {
+        if matches_prefix(name, &prefix_lower).is_none() {
+            continue;
+        }
+        let already = is_already_imported(source, fqcn);
+        let auto_import = if already {
+            None
+        } else {
+            Some((*fqcn).to_string())
+        };
+        let detail = if already {
+            format!("{src_label} (已导入)")
+        } else {
+            format!("自动导入 {fqcn}")
+        };
+        push_ranked_imp((*name).to_string(), kind, Some(detail), auto_import, &prefix_lower, 1);
+    }
+
+    // Full JDK src.zip index for prefixes >= 2 chars (covers `HttpClient`, `StringBuffer`, etc.)
+    if prefix_lower.len() >= 2 {
+        let mut extra_jdk = 0usize;
+        for (name, fqcns) in jdk_class_index() {
+            if !name.to_lowercase().starts_with(&prefix_lower) {
+                continue;
+            }
+            for fqcn in fqcns.iter().take(2) {
+                let already = is_already_imported(source, fqcn);
+                let auto_import = if already { None } else { Some(fqcn.clone()) };
+                let detail = if already {
+                    fqcn.clone()
+                } else {
+                    format!("自动导入 {fqcn}")
+                };
+                push_ranked_imp(name.clone(), "class", Some(detail), auto_import, &prefix_lower, 2);
+                extra_jdk += 1;
+                if extra_jdk >= 24 {
+                    break;
+                }
+            }
+            if extra_jdk >= 24 {
+                break;
+            }
+        }
+    }
+
     for (name, sig) in KOTLIN_STDLIB {
-        push_ranked((*name).to_string(), "function", Some((*sig).to_string()), &prefix_lower, 1);
+        push_ranked_imp((*name).to_string(), "function", Some((*sig).to_string()), None, &prefix_lower, 1);
     }
     for kw in KOTLIN_KEYWORDS {
-        push_ranked((*kw).to_string(), "keyword", Some("keyword".to_string()), &prefix_lower, 1);
+        push_ranked_imp((*kw).to_string(), "keyword", Some("keyword".to_string()), None, &prefix_lower, 1);
     }
 
     ranked.sort_by_key(|(s, seq, _)| (*s, *seq));
@@ -3103,6 +3479,65 @@ fun demo() {
         invalidate_workspace_file_cache(&helper.to_string_lossy());
         let c2 = fallback_completion(&ws_str, "", "val", 1, 4);
         assert!(c2.iter().any(|i| i.label == "valueTwoExtended"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_auto_import_completion_and_candidates() {
+        // 1. Standard JDK catalog in completion (`List`, `File`, `LocalDateTime`)
+        let list_comps = fallback_completion("", "", "List", 1, 5);
+        assert!(
+            list_comps.iter().any(|c| c.label == "List" && c.auto_import.as_deref() == Some("java.util.List")),
+            "expected java.util.List auto_import"
+        );
+
+        let file_comps = fallback_completion("", "", "File", 1, 5);
+        assert!(
+            file_comps.iter().any(|c| c.label == "File" && c.auto_import.as_deref() == Some("java.io.File")),
+            "expected java.io.File auto_import"
+        );
+
+        let ldt_comps = fallback_completion("", "", "LocalDate", 1, 10);
+        assert!(
+            ldt_comps.iter().any(|c| c.label == "LocalDateTime" && c.auto_import.as_deref() == Some("java.time.LocalDateTime")),
+            "expected java.time.LocalDateTime auto_import"
+        );
+
+        // 2. Already imported -> no duplicate auto_import
+        let imported_src = "import java.io.File\nval f = File";
+        let imp_cands = resolve_import_candidates("", "", imported_src, "File");
+        assert!(!imp_cands.iter().any(|c| c.fqcn == "java.io.File"));
+
+        // 3. JDK src.zip index resolution (`HttpClient` -> `java.net.http.HttpClient`)
+        let http_cands = resolve_import_candidates("", "", "fun main() {}", "HttpClient");
+        assert!(
+            http_cands.iter().any(|c| c.fqcn == "java.net.http.HttpClient"),
+            "expected java.net.http.HttpClient in {:?}",
+            http_cands
+        );
+
+        // 4. Workspace cross-package auto-import & same-package suppression
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("kestrel_autoimp_test_{nanos}"));
+        fs::create_dir_all(&tmp).unwrap();
+        let model_file = tmp.join("OrderModel.kt");
+        fs::write(&model_file, "package com.demo.model\n\ndata class OrderModel(val id: String)").unwrap();
+
+        let ws_str = tmp.to_string_lossy().to_string();
+        let diff_pkg_src = "package com.demo.app\nfun demo() { Order }";
+        let comps = fallback_completion(&ws_str, "", diff_pkg_src, 2, 19);
+        assert!(comps.iter().any(|c| c.label == "OrderModel" && c.auto_import.as_deref() == Some("com.demo.model.OrderModel")));
+
+        let cands_diff = resolve_import_candidates(&ws_str, "", diff_pkg_src, "OrderModel");
+        assert!(cands_diff.iter().any(|c| c.fqcn == "com.demo.model.OrderModel"));
+
+        let same_pkg_src = "package com.demo.model\nfun demo() { OrderModel }";
+        let cands_same = resolve_import_candidates(&ws_str, "", same_pkg_src, "OrderModel");
+        assert!(!cands_same.iter().any(|c| c.fqcn == "com.demo.model.OrderModel"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
