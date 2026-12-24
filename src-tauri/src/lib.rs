@@ -12,7 +12,24 @@ pub mod syntax;
 pub mod terminal;
 pub mod workspace;
 
-use tauri::Emitter;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tauri::{Emitter, Manager, RunEvent, State};
+
+/// Set once the frontend confirms quitting (after the unsaved-changes
+/// prompt). Until then, exit requests (Cmd+Q, menu Quit) are held back
+/// and forwarded to the frontend as an `exit-requested` event.
+pub struct ExitGuard {
+    allow_exit: AtomicBool,
+}
+
+/// Called by the frontend after the user saves/discards unsaved changes
+/// (or when there are none) to let the app actually quit.
+#[tauri::command]
+fn confirm_exit(app: tauri::AppHandle, guard: State<'_, ExitGuard>) {
+    guard.allow_exit.store(true, Ordering::SeqCst);
+    app.exit(0);
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -25,6 +42,9 @@ pub fn run() {
         })
         .on_menu_event(|app, event| {
             let _ = app.emit("menu-action", event.id().as_ref());
+        })
+        .manage(ExitGuard {
+            allow_exit: AtomicBool::new(false),
         })
         .manage(terminal::TerminalManager::new())
         .manage(runner::RunnerManager::new())
@@ -92,7 +112,22 @@ pub fn run() {
             plugins::run_stdio_plugin_command,
             plugins::get_plugins_dir,
             plugins::get_plugin_protocol_doc_path,
+            confirm_exit,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Kestrel IDE");
+        .build(tauri::generate_context!())
+        .expect("error while building Kestrel IDE")
+        .run(|app, event| {
+            if let RunEvent::ExitRequested { api, .. } = event {
+                let allowed = app
+                    .try_state::<ExitGuard>()
+                    .map(|guard| guard.allow_exit.load(Ordering::SeqCst))
+                    .unwrap_or(false);
+                // No window left (e.g. last window closed on Windows/Linux):
+                // nothing can show the prompt, so let the app exit.
+                if !allowed && !app.webview_windows().is_empty() {
+                    api.prevent_exit();
+                    let _ = app.emit("exit-requested", ());
+                }
+            }
+        });
 }

@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   BreakpointSpec,
@@ -70,6 +71,36 @@ export async function pickNewFilePath(defaultDir: string | null): Promise<string
 
 export function rebuildAppMenu(lang: string): Promise<void> {
   return invoke<void>("rebuild_app_menu", { lang });
+}
+
+const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+/**
+ * Window close button / Cmd+W. The handler receives `prevent` and must
+ * call it synchronously to stop the window from closing (used to show
+ * the unsaved-changes prompt first).
+ */
+export function onWindowCloseRequested(
+  handler: (prevent: () => void) => void
+): Promise<UnlistenFn> {
+  if (!isTauri) return Promise.resolve(() => {});
+  return getCurrentWindow().onCloseRequested((event) => {
+    handler(() => event.preventDefault());
+  });
+}
+
+/**
+ * App quit (Cmd+Q / menu Quit), held back by the Rust side until the
+ * frontend confirms via `confirmExit`.
+ */
+export function onExitRequested(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauri) return Promise.resolve(() => {});
+  return listen("exit-requested", () => handler());
+}
+
+export function confirmExit(): Promise<void> {
+  if (!isTauri) return Promise.resolve();
+  return invoke<void>("confirm_exit");
 }
 
 export function onMenuAction(

@@ -96,7 +96,10 @@ import {
   onLspDiagnostics,
   onLspProgress,
   onLspStatus,
+  confirmExit,
+  onExitRequested,
   onMenuAction,
+  onWindowCloseRequested,
   onRunnerFinished,
   onRunnerOutput,
   parseKotlinOutline,
@@ -1071,6 +1074,32 @@ export const App: React.FC = () => {
   const handleCloseWorkspace = useCallback(() => {
     guardDirtyTabs(closeWorkspaceNow);
   }, [guardDirtyTabs, closeWorkspaceNow]);
+
+  // Closing the window or quitting the app must not silently drop
+  // unsaved changes: intercept both and reuse the dirty-tabs prompt.
+  // Proceeding quits the app (the app has no window-reopen handling,
+  // so leaving a windowless process behind would strand the user).
+  useEffect(() => {
+    const hasDirtyTabs = () =>
+      tabsRef.current.some((t) => t.isDirty && !t.isReadOnly && !t.isBinary);
+    const proceedExit = () => {
+      void confirmExit();
+    };
+    let unlistenClose: (() => void) | null = null;
+    let unlistenExit: (() => void) | null = null;
+    void onWindowCloseRequested((prevent) => {
+      if (!hasDirtyTabs()) return;
+      prevent();
+      guardDirtyTabs(proceedExit);
+    }).then((fn) => (unlistenClose = fn));
+    void onExitRequested(() => {
+      guardDirtyTabs(proceedExit);
+    }).then((fn) => (unlistenExit = fn));
+    return () => {
+      unlistenClose?.();
+      unlistenExit?.();
+    };
+  }, [guardDirtyTabs]);
 
   const handleMarkDirty = useCallback((path: string) => {
     setTabs((prev) => {
