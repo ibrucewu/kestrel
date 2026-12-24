@@ -8,7 +8,7 @@ name: Build (macOS)
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [ci/verify-build]
   pull_request:
 
 concurrency:
