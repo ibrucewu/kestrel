@@ -1,0 +1,42 @@
+name: Build (macOS)
+
+# Verify every PR and main push actually compiles on macOS:
+# frontend typecheck + bundle, then the Tauri/Rust app binary.
+# Packaging/signing is intentionally skipped (--no-bundle);
+# this is a compile check, not a release pipeline.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build app (no bundle)
+        run: pnpm tauri build --no-bundle
