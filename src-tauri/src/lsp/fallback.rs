@@ -1,6 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use ignore::WalkBuilder;
 
@@ -1758,6 +1760,224 @@ fn find_lookup_binding<'a>(bindings: &'a [Binding], name: &str, cursor_line: usi
         .and_then(|b| b.ty.as_deref())
 }
 
+#[derive(Debug, Clone)]
+struct CachedTopSymbol {
+    name: String,
+    kind: &'static str,
+    detail: String,
+}
+
+#[derive(Debug, Clone)]
+struct CachedClassMember {
+    name: String,
+    kind: &'static str,
+    detail: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedClassInfo {
+    is_enum: bool,
+    enum_entries: Vec<String>,
+    members: Vec<CachedClassMember>,
+}
+
+#[derive(Debug)]
+struct CachedFileIndex {
+    path: String,
+    #[allow(dead_code)]
+    file_name: String,
+    mtime: Option<SystemTime>,
+    file_len: u64,
+    raw_source: String,
+    top_symbols: Vec<CachedTopSymbol>,
+    classes: HashMap<String, CachedClassInfo>,
+}
+
+struct WorkspaceCache {
+    last_scan: Instant,
+    files: HashMap<String, Arc<CachedFileIndex>>,
+}
+
+static WORKSPACE_CACHE: OnceLock<Mutex<HashMap<String, WorkspaceCache>>> = OnceLock::new();
+const WORKSPACE_SCAN_TTL: Duration = Duration::from_secs(3);
+
+fn workspace_cache() -> &'static Mutex<HashMap<String, WorkspaceCache>> {
+    WORKSPACE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn build_cached_file_index(path: &Path, mtime: Option<SystemTime>, file_len: u64) -> Option<Arc<CachedFileIndex>> {
+    let raw_source = fs::read_to_string(path).ok()?;
+    let path_str = path.to_string_lossy().to_string();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("workspace")
+        .to_string();
+
+    let mut top_symbols = Vec::new();
+    let mut classes: HashMap<String, CachedClassInfo> = HashMap::new();
+
+    if let Ok(parsed) = syntax::parse_kotlin_outline_sync(&raw_source) {
+        let mut flat = Vec::new();
+        flatten_symbols(&parsed.symbols, &mut flat);
+
+        for sym in flat {
+            if sym.kind == SymbolKind::Package || sym.name.starts_with('<') {
+                continue;
+            }
+            let detail = if sym.kind == SymbolKind::Class {
+                if let Some(ctor_sig) = extract_primary_ctor_signature(&raw_source, &sym.name) {
+                    format!("class {}{}", sym.name, ctor_sig)
+                } else {
+                    sym.detail.clone().unwrap_or_else(|| file_name.clone())
+                }
+            } else {
+                sym.detail.clone().unwrap_or_else(|| file_name.clone())
+            };
+            top_symbols.push(CachedTopSymbol {
+                name: sym.name.clone(),
+                kind: kind_to_str(sym.kind),
+                detail,
+            });
+
+            if matches!(
+                sym.kind,
+                SymbolKind::Class | SymbolKind::Interface | SymbolKind::Object | SymbolKind::Enum
+            ) {
+                let mut members = Vec::new();
+                for (pname, pty) in collect_primary_ctor_properties(&raw_source, &sym.name) {
+                    members.push(CachedClassMember {
+                        name: pname,
+                        kind: "property",
+                        detail: Some(format!("val : {pty}")),
+                    });
+                }
+                for child in &sym.children {
+                    if child.kind == SymbolKind::CompanionObject {
+                        for m in &child.children {
+                            members.push(CachedClassMember {
+                                name: m.name.clone(),
+                                kind: kind_to_str(m.kind),
+                                detail: m.detail.clone(),
+                            });
+                        }
+                    } else {
+                        members.push(CachedClassMember {
+                            name: child.name.clone(),
+                            kind: kind_to_str(child.kind),
+                            detail: child.detail.clone(),
+                        });
+                    }
+                }
+                let is_enum = sym.kind == SymbolKind::Enum;
+                let enum_entries = if is_enum {
+                    collect_enum_entries(&raw_source, &sym.name)
+                } else {
+                    Vec::new()
+                };
+                let entry = classes.entry(sym.name.clone()).or_insert_with(|| CachedClassInfo {
+                    is_enum,
+                    enum_entries: Vec::new(),
+                    members: Vec::new(),
+                });
+                if is_enum {
+                    entry.is_enum = true;
+                    entry.enum_entries.extend(enum_entries);
+                }
+                entry.members.extend(members);
+            }
+        }
+    }
+
+    Some(Arc::new(CachedFileIndex {
+        path: path_str,
+        file_name,
+        mtime,
+        file_len,
+        raw_source,
+        top_symbols,
+        classes,
+    }))
+}
+
+/// Return cached workspace Kotlin file indices. Uses a 3s directory-scan TTL and
+/// incremental `(mtime, file_len)` validation so typing triggers zero disk I/O
+/// and zero redundant Tree-sitter parses.
+fn get_workspace_cached_files(workspace_path: &str, exclude: &str) -> Vec<Arc<CachedFileIndex>> {
+    if workspace_path.is_empty() {
+        return Vec::new();
+    }
+
+    {
+        if let Ok(map) = workspace_cache().lock() {
+            if let Some(ws) = map.get(workspace_path) {
+                if ws.last_scan.elapsed() < WORKSPACE_SCAN_TTL {
+                    return ws
+                        .files
+                        .values()
+                        .filter(|f| f.path != exclude)
+                        .cloned()
+                        .collect();
+                }
+            }
+        }
+    }
+
+    let disk_paths = collect_workspace_kt_files(workspace_path, "");
+    let existing_snapshot: HashMap<String, Arc<CachedFileIndex>> = workspace_cache()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(workspace_path).map(|ws| ws.files.clone()))
+        .unwrap_or_default();
+
+    let mut next_files: HashMap<String, Arc<CachedFileIndex>> = HashMap::with_capacity(disk_paths.len());
+    for path in disk_paths {
+        let path_str = path.to_string_lossy().to_string();
+        let meta = fs::metadata(&path).ok();
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let file_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+
+        if let Some(cached) = existing_snapshot.get(&path_str) {
+            if cached.mtime == mtime && cached.file_len == file_len {
+                next_files.insert(path_str, Arc::clone(cached));
+                continue;
+            }
+        }
+        if let Some(built) = build_cached_file_index(&path, mtime, file_len) {
+            next_files.insert(path_str, built);
+        }
+    }
+
+    let result: Vec<Arc<CachedFileIndex>> = next_files
+        .values()
+        .filter(|f| f.path != exclude)
+        .cloned()
+        .collect();
+
+    if let Ok(mut map) = workspace_cache().lock() {
+        map.insert(
+            workspace_path.to_string(),
+            WorkspaceCache {
+                last_scan: Instant::now(),
+                files: next_files,
+            },
+        );
+    }
+
+    result
+}
+
+/// Immediately invalidate a saved/modified file in the workspace symbol cache.
+pub fn invalidate_workspace_file_cache(file_path: &str) {
+    if let Ok(mut map) = workspace_cache().lock() {
+        for ws in map.values_mut() {
+            if ws.files.remove(file_path).is_some() {
+                ws.last_scan = Instant::now() - WORKSPACE_SCAN_TTL - Duration::from_secs(1);
+            }
+        }
+    }
+}
+
 fn find_decl_return_type(
     all_sources: &[String],
     owner_type: Option<&str>,
@@ -1777,7 +1997,7 @@ fn find_decl_return_type(
         }
 
         // 2. Tree-sitter symbol outline for class/top-level properties & methods
-        if let Ok(parsed) = syntax::parse_kotlin_outline(text.clone()) {
+        if let Ok(parsed) = syntax::parse_kotlin_outline_sync(text) {
             let mut flat = Vec::new();
             flatten_symbols(&parsed.symbols, &mut flat);
 
@@ -2307,7 +2527,7 @@ pub fn fallback_definition(
     let mut locations = Vec::new();
 
     let search_in_source = |file_path: &str, text: &str, out: &mut Vec<LspLocation>| {
-        if let Ok(parsed) = syntax::parse_kotlin_outline(text.to_string()) {
+        if let Ok(parsed) = syntax::parse_kotlin_outline_sync(text) {
             let mut flat = Vec::new();
             flatten_symbols(&parsed.symbols, &mut flat);
             for sym in flat {
@@ -2363,7 +2583,7 @@ pub fn fallback_hover(
 
     // 2. Check workspace Kotlin declarations (with KDoc comments attached!)
     let find_in = |file_path: &str, text: &str| -> Option<LspHover> {
-        let parsed = syntax::parse_kotlin_outline(text.to_string()).ok()?;
+        let parsed = syntax::parse_kotlin_outline_sync(text).ok()?;
         let mut flat = Vec::new();
         flatten_symbols(&parsed.symbols, &mut flat);
         let sym = flat
@@ -2449,14 +2669,12 @@ pub fn fallback_completion(
     // Dot-member completion (`"hello".`, `runner.`, `tasks.`, `task.title.`, `TaskRegistry.`, `Priority.`)
     if let Some((receiver_expr, prefix)) = extract_dot_receiver(source, line, col) {
         let prefix_lower = prefix.to_lowercase();
+        let cached_files = get_workspace_cached_files(workspace_path, current_file);
 
-        let mut all_sources = vec![source.to_string()];
-        if !workspace_path.is_empty() {
-            for kt_file in collect_workspace_kt_files(workspace_path, current_file) {
-                if let Ok(text) = fs::read_to_string(&kt_file) {
-                    all_sources.push(text);
-                }
-            }
+        let mut all_sources = Vec::with_capacity(cached_files.len() + 1);
+        all_sources.push(source.to_string());
+        for f in &cached_files {
+            all_sources.push(f.raw_source.clone());
         }
 
         let bindings = extract_bindings(source, &all_sources, line);
@@ -2525,33 +2743,47 @@ pub fn fallback_completion(
                     }
                 }
                 _ => {
-                    for text in &all_sources {
-                        // Primary constructor properties
-                        for (pname, pty) in collect_primary_ctor_properties(text, &base_ty) {
-                            push_ranked(pname, "property", Some(format!("val : {pty}")), &prefix_lower, 0);
-                        }
-                        if let Ok(parsed) = syntax::parse_kotlin_outline(text.clone()) {
-                            let mut flat = Vec::new();
-                            flatten_symbols(&parsed.symbols, &mut flat);
-                            for sym in flat {
-                                if sym.name == base_ty {
-                                    if sym.kind == SymbolKind::Enum {
-                                        for e in collect_enum_entries(text, &base_ty) {
-                                            push_ranked(e, "enum", Some(base_ty.clone()), &prefix_lower, 0);
-                                        }
-                                        push_ranked("entries".into(), "property", Some(format!("EnumEntries<{base_ty}>")), &prefix_lower, 0);
-                                        push_ranked("valueOf".into(), "function", Some(format!("fun valueOf(value: String): {base_ty}")), &prefix_lower, 0);
+                    // Check current buffer live (unsaved changes)
+                    for (pname, pty) in collect_primary_ctor_properties(source, &base_ty) {
+                        push_ranked(pname, "property", Some(format!("val : {pty}")), &prefix_lower, 0);
+                    }
+                    if let Ok(parsed) = syntax::parse_kotlin_outline_sync(source) {
+                        let mut flat = Vec::new();
+                        flatten_symbols(&parsed.symbols, &mut flat);
+                        for sym in flat {
+                            if sym.name == base_ty {
+                                if sym.kind == SymbolKind::Enum {
+                                    for e in collect_enum_entries(source, &base_ty) {
+                                        push_ranked(e, "enum", Some(base_ty.clone()), &prefix_lower, 0);
                                     }
-                                    for child in &sym.children {
-                                        if child.kind == SymbolKind::CompanionObject {
-                                            for m in &child.children {
-                                                push_ranked(m.name.clone(), kind_to_str(m.kind), m.detail.clone(), &prefix_lower, 0);
-                                            }
-                                        } else {
-                                            push_ranked(child.name.clone(), kind_to_str(child.kind), child.detail.clone(), &prefix_lower, 0);
+                                    push_ranked("entries".into(), "property", Some(format!("EnumEntries<{base_ty}>")), &prefix_lower, 0);
+                                    push_ranked("valueOf".into(), "function", Some(format!("fun valueOf(value: String): {base_ty}")), &prefix_lower, 0);
+                                }
+                                for child in &sym.children {
+                                    if child.kind == SymbolKind::CompanionObject {
+                                        for m in &child.children {
+                                            push_ranked(m.name.clone(), kind_to_str(m.kind), m.detail.clone(), &prefix_lower, 0);
                                         }
+                                    } else {
+                                        push_ranked(child.name.clone(), kind_to_str(child.kind), child.detail.clone(), &prefix_lower, 0);
                                     }
                                 }
+                            }
+                        }
+                    }
+
+                    // Check cached workspace files (zero disk I/O / zero Tree-sitter re-parse)
+                    for file_idx in &cached_files {
+                        if let Some(info) = file_idx.classes.get(&base_ty) {
+                            if info.is_enum {
+                                for e in &info.enum_entries {
+                                    push_ranked(e.clone(), "enum", Some(base_ty.clone()), &prefix_lower, 0);
+                                }
+                                push_ranked("entries".into(), "property", Some(format!("EnumEntries<{base_ty}>")), &prefix_lower, 0);
+                                push_ranked("valueOf".into(), "function", Some(format!("fun valueOf(value: String): {base_ty}")), &prefix_lower, 0);
+                            }
+                            for m in &info.members {
+                                push_ranked(m.name.clone(), m.kind, m.detail.clone(), &prefix_lower, 0);
                             }
                         }
                     }
@@ -2568,7 +2800,7 @@ pub fn fallback_completion(
         return ranked.into_iter().take(120).map(|(_, _, item)| item).collect();
     }
 
-    // Normal identifier completion
+    // Normal identifier completion (ultra-fast: only parses current buffer; workspace comes from cache)
     let prefix_lower = extract_prefix_at_position(source, line, col).to_lowercase();
 
     let all_sources_min = vec![source.to_string()];
@@ -2585,41 +2817,36 @@ pub fn fallback_completion(
         }
     }
 
-    let mut collect_from = |text: &str, source_label: &str| {
-        if let Ok(parsed) = syntax::parse_kotlin_outline(text.to_string()) {
-            let mut flat = Vec::new();
-            flatten_symbols(&parsed.symbols, &mut flat);
-            for sym in flat {
-                if sym.kind == SymbolKind::Package || sym.name.starts_with('<') {
-                    continue;
-                }
-                let detail = if sym.kind == SymbolKind::Class {
-                    if let Some(ctor_sig) = extract_primary_ctor_signature(text, &sym.name) {
-                        format!("class {}{}", sym.name, ctor_sig)
-                    } else {
-                        sym.detail
-                            .clone()
-                            .unwrap_or_else(|| source_label.to_string())
-                    }
-                } else {
-                    sym.detail
-                        .clone()
-                        .unwrap_or_else(|| source_label.to_string())
-                };
-                push_ranked(sym.name.clone(), kind_to_str(sym.kind), Some(detail), &prefix_lower, 0);
+    if let Ok(parsed) = syntax::parse_kotlin_outline_sync(source) {
+        let mut flat = Vec::new();
+        flatten_symbols(&parsed.symbols, &mut flat);
+        for sym in flat {
+            if sym.kind == SymbolKind::Package || sym.name.starts_with('<') {
+                continue;
             }
+            let detail = if sym.kind == SymbolKind::Class {
+                if let Some(ctor_sig) = extract_primary_ctor_signature(source, &sym.name) {
+                    format!("class {}{}", sym.name, ctor_sig)
+                } else {
+                    sym.detail.clone().unwrap_or_else(|| "当前文件".to_string())
+                }
+            } else {
+                sym.detail.clone().unwrap_or_else(|| "当前文件".to_string())
+            };
+            push_ranked(sym.name.clone(), kind_to_str(sym.kind), Some(detail), &prefix_lower, 0);
         }
-    };
+    }
 
-    collect_from(source, "当前文件");
     if !workspace_path.is_empty() {
-        for kt_file in collect_workspace_kt_files(workspace_path, current_file) {
-            let fname = kt_file
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("workspace");
-            if let Ok(text) = fs::read_to_string(&kt_file) {
-                collect_from(&text, fname);
+        for file_idx in get_workspace_cached_files(workspace_path, current_file) {
+            for sym in &file_idx.top_symbols {
+                push_ranked(
+                    sym.name.clone(),
+                    sym.kind,
+                    Some(sym.detail.clone()),
+                    &prefix_lower,
+                    0,
+                );
             }
         }
     }
@@ -2854,5 +3081,29 @@ fun demo() {
         let send = fn_comps.iter().find(|c| c.label == "sendNotice").expect("missing sendNotice");
         let send_detail = send.detail.as_deref().unwrap_or("");
         assert!(send_detail.contains("retryCount: Int = 3"), "signature was truncated: {send_detail}");
+    }
+
+    #[test]
+    fn test_workspace_symbol_cache_and_invalidation() {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("kestrel_cache_test_{nanos}"));
+        fs::create_dir_all(&tmp).unwrap();
+        let helper = tmp.join("Helper.kt");
+        fs::write(&helper, "fun valueOne() = 1").unwrap();
+
+        let ws_str = tmp.to_string_lossy().to_string();
+        let c1 = fallback_completion(&ws_str, "", "val", 1, 4);
+        assert!(c1.iter().any(|i| i.label == "valueOne"));
+
+        // Overwrite file and explicitly invalidate cache -> new symbol must appear immediately
+        fs::write(&helper, "fun valueTwoExtended() = 2").unwrap();
+        invalidate_workspace_file_cache(&helper.to_string_lossy());
+        let c2 = fallback_completion(&ws_str, "", "val", 1, 4);
+        assert!(c2.iter().any(|i| i.label == "valueTwoExtended"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

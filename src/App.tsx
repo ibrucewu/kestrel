@@ -237,6 +237,7 @@ export const App: React.FC = () => {
   const activeRunIdRef = useRef<number | null>(null);
   const tabsRef = useRef<OpenTab[]>([]);
   tabsRef.current = tabs;
+  const liveContentGetterRef = useRef<((path: string) => string | null) | null>(null);
   const workspacePathRef = useRef<string | null>(workspacePath);
   workspacePathRef.current = workspacePath;
   const activeTabPathRef = useRef<string | null>(activeTabPath);
@@ -866,23 +867,24 @@ export const App: React.FC = () => {
         showToast("info", "外部库源码为只读文件，无法保存修改");
         return;
       }
+      const liveContent = liveContentGetterRef.current?.(path) ?? target.content;
       try {
-        await writeFileContent(target.path, target.content);
+        await writeFileContent(target.path, liveContent);
         setTabs((prev) =>
           prev.map((t) =>
             t.path === path
-              ? { ...t, savedContent: t.content, isDirty: false }
+              ? { ...t, content: liveContent, savedContent: liveContent, isDirty: false }
               : t
           )
         );
         if (isKotlinFile(target.extension)) {
-          void lspDidSave(target.path, target.content).catch(() => {});
+          void lspDidSave(target.path, liveContent).catch(() => {});
         }
         pluginHost.notifyDidSave({
           path: target.path,
           name: target.name,
           extension: target.extension,
-          content: target.content,
+          content: liveContent,
           cursorLine: target.cursorLine,
           cursorCol: target.cursorCol,
           isReadOnly: target.isReadOnly,
@@ -949,6 +951,18 @@ export const App: React.FC = () => {
       void saveSessionState(null, [], null, []).catch(() => {});
     }
   }, [handleCloseAllTabs]);
+
+  const handleMarkDirty = useCallback((path: string) => {
+    setTabs((prev) => {
+      const idx = prev.findIndex((t) => t.path === path);
+      if (idx === -1) return prev;
+      const cur = prev[idx];
+      if (cur.isDirty && !cur.isPreview) return prev;
+      const copy = [...prev];
+      copy[idx] = { ...cur, isDirty: true, isPreview: false };
+      return copy;
+    });
+  }, []);
 
   const handleContentChange = useCallback(
     (path: string, content: string) => {
@@ -1228,7 +1242,7 @@ export const App: React.FC = () => {
           path: cur.path,
           name: cur.name,
           extension: cur.extension,
-          content: cur.content,
+          content: liveContentGetterRef.current?.(cur.path) ?? cur.content,
           cursorLine: cur.cursorLine,
           cursorCol: cur.cursorCol,
           isReadOnly: cur.isReadOnly,
@@ -2390,6 +2404,7 @@ export const App: React.FC = () => {
                 }
                 onToggleBreakpoint={handleToggleBreakpoint}
                 onContentChange={handleContentChange}
+                onMarkDirty={handleMarkDirty}
                 onCursorChange={handleCursorChange}
                 onSave={(path) => void handleSaveTab(path)}
                 onJumpConsumed={() => setPendingJump(null)}
@@ -2397,6 +2412,7 @@ export const App: React.FC = () => {
                 onJumpToLocation={(filePath, line, col) =>
                   void openFileAtLocation(filePath, line, col, false)
                 }
+                liveContentGetterRef={liveContentGetterRef}
               />
             ) : (
               <WelcomeView

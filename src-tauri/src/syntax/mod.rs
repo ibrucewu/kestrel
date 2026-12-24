@@ -330,8 +330,7 @@ fn collect_errors(node: Node<'_>, error_lines: &mut Vec<usize>) {
     }
 }
 
-#[tauri::command]
-pub fn parse_kotlin_outline(source: String) -> Result<ParseOutlineResult, AppError> {
+pub fn parse_kotlin_outline_sync(source: &str) -> Result<ParseOutlineResult, AppError> {
     let start = Instant::now();
     let mut parser = Parser::new();
     parser
@@ -339,12 +338,12 @@ pub fn parse_kotlin_outline(source: String) -> Result<ParseOutlineResult, AppErr
         .map_err(|err| AppError::ParseError(format!("无法加载 Kotlin 语法: {err}")))?;
 
     let tree = parser
-        .parse(&source, None)
+        .parse(source, None)
         .ok_or_else(|| AppError::ParseError("Tree-sitter 解析失败".to_string()))?;
 
     let root = tree.root_node();
     let mut symbols = Vec::new();
-    collect_symbols(root, &source, &mut symbols);
+    collect_symbols(root, source, &mut symbols);
 
     let mut error_lines = Vec::new();
     if root.has_error() {
@@ -360,6 +359,13 @@ pub fn parse_kotlin_outline(source: String) -> Result<ParseOutlineResult, AppErr
         has_syntax_errors: !error_lines.is_empty(),
         error_lines,
     })
+}
+
+#[tauri::command]
+pub async fn parse_kotlin_outline(source: String) -> Result<ParseOutlineResult, AppError> {
+    tauri::async_runtime::spawn_blocking(move || parse_kotlin_outline_sync(&source))
+        .await
+        .map_err(|e| AppError::ParseError(format!("语法解析线程异常: {e}")))?
 }
 
 #[cfg(test)]
@@ -411,7 +417,7 @@ fun main() {
 }
 "#;
 
-        let result = parse_kotlin_outline(sample.to_string()).expect("parse should succeed");
+        let result = parse_kotlin_outline_sync(sample).expect("parse should succeed");
         assert!(!result.has_syntax_errors, "unexpected errors: {:?}", result.error_lines);
 
         let pkg = find_symbol(&result.symbols, "com.kestrel.demo");
@@ -437,7 +443,7 @@ fun broken( {
     val x = 1 +
 }
 "#;
-        let result = parse_kotlin_outline(broken.to_string()).expect("parse should return result");
+        let result = parse_kotlin_outline_sync(broken).expect("parse should return result");
         assert!(result.has_syntax_errors);
         assert!(!result.error_lines.is_empty());
     }

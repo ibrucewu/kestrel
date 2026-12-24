@@ -96,11 +96,13 @@ interface EditorPaneProps {
   debugActiveLine: number | null;
   onToggleBreakpoint: (path: string, line: number) => void;
   onContentChange: (path: string, content: string) => void;
+  onMarkDirty?: (path: string) => void;
   onCursorChange: (path: string, line: number, col: number) => void;
   onSave: (path: string) => void;
   onJumpConsumed: () => void;
   onEditorOpConsumed: () => void;
   onJumpToLocation: (path: string, line: number, col: number) => void;
+  liveContentGetterRef?: React.MutableRefObject<((path: string) => string | null) | null>;
 }
 
 function buildEditorConfigExtension(cfg: EditorSettingsProp) {
@@ -710,11 +712,13 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   debugActiveLine,
   onToggleBreakpoint,
   onContentChange,
+  onMarkDirty,
   onCursorChange,
   onSave,
   onJumpConsumed,
   onEditorOpConsumed,
   onJumpToLocation,
+  liveContentGetterRef,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
@@ -724,8 +728,13 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   const activePathRef = useRef<string>(tab.path);
   const activeExtRef = useRef<string | null>(tab.extension);
   const workspaceRef = useRef<string | null>(workspacePath);
+  const contentTimerRef = useRef<number | null>(null);
+  const cursorTimerRef = useRef<number | null>(null);
+  const pendingContentPathRef = useRef<string | null>(null);
+  const pendingCursorRef = useRef<{ path: string; line: number; col: number } | null>(null);
   const callbacksRef = useRef({
     onContentChange,
+    onMarkDirty,
     onCursorChange,
     onSave,
     onJumpToLocation,
@@ -734,6 +743,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
 
   callbacksRef.current = {
     onContentChange,
+    onMarkDirty,
     onCursorChange,
     onSave,
     onJumpToLocation,
@@ -742,6 +752,33 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   activePathRef.current = tab.path;
   activeExtRef.current = tab.extension;
   workspaceRef.current = workspacePath;
+
+  const flushPendingContent = () => {
+    if (contentTimerRef.current !== null) {
+      window.clearTimeout(contentTimerRef.current);
+      contentTimerRef.current = null;
+    }
+    const pendingPath = pendingContentPathRef.current;
+    if (!pendingPath) return;
+    pendingContentPathRef.current = null;
+    const state =
+      pendingPath === activePathRef.current && viewRef.current
+        ? viewRef.current.state
+        : stateCacheRef.current.get(pendingPath);
+    if (state) {
+      callbacksRef.current.onContentChange(pendingPath, state.doc.toString());
+    }
+  };
+
+  if (liveContentGetterRef) {
+    liveContentGetterRef.current = (targetPath: string) => {
+      if (targetPath === activePathRef.current && viewRef.current) {
+        return viewRef.current.state.doc.toString();
+      }
+      const cached = stateCacheRef.current.get(targetPath);
+      return cached ? cached.doc.toString() : null;
+    };
+  }
 
   const triggerDefinitionAtPos = async (view: EditorView, pos: number) => {
     const ext = activeExtRef.current?.toLowerCase();
@@ -795,6 +832,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
           lineNum,
           colNum
         );
+        if (context.aborted) return null;
         const pluginItems = dotMatch
           ? []
           : pluginHost.getCompletions(
@@ -938,10 +976,27 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     const updateListener = EditorView.updateListener.of((update) => {
       const currentPath = activePathRef.current;
       if (update.docChanged) {
-        callbacksRef.current.onContentChange(
-          currentPath,
-          update.state.doc.toString()
-        );
+        // Keep stateCache fresh in O(1) without serializing doc.toString() on every keystroke
+        stateCacheRef.current.set(currentPath, update.state);
+        callbacksRef.current.onMarkDirty?.(currentPath);
+        pendingContentPathRef.current = currentPath;
+        if (contentTimerRef.current !== null) {
+          window.clearTimeout(contentTimerRef.current);
+        }
+        contentTimerRef.current = window.setTimeout(() => {
+          contentTimerRef.current = null;
+          const p = pendingContentPathRef.current;
+          if (!p) return;
+          pendingContentPathRef.current = null;
+          const st =
+            p === activePathRef.current && viewRef.current
+              ? viewRef.current.state
+              : stateCacheRef.current.get(p);
+          if (st) {
+            callbacksRef.current.onContentChange(p, st.doc.toString());
+          }
+        }, 120);
+
         if (
           !target.isReadOnly &&
           isKt &&
@@ -963,11 +1018,22 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       if (update.selectionSet || update.docChanged) {
         const pos = update.state.selection.main.head;
         const line = update.state.doc.lineAt(pos);
-        callbacksRef.current.onCursorChange(
-          currentPath,
-          line.number,
-          pos - line.from + 1
-        );
+        pendingCursorRef.current = {
+          path: currentPath,
+          line: line.number,
+          col: pos - line.from + 1,
+        };
+        if (cursorTimerRef.current !== null) {
+          window.clearTimeout(cursorTimerRef.current);
+        }
+        cursorTimerRef.current = window.setTimeout(() => {
+          cursorTimerRef.current = null;
+          const c = pendingCursorRef.current;
+          if (c) {
+            pendingCursorRef.current = null;
+            callbacksRef.current.onCursorChange(c.path, c.line, c.col);
+          }
+        }, 80);
       }
     });
 
@@ -1010,7 +1076,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
         autocompletion({
           override: isKt ? [kotlinCompletionSource] : undefined,
           activateOnTyping: true,
-          activateOnTypingDelay: 40,
+          activateOnTypingDelay: 90,
           maxRenderedOptions: 100,
           icons: true,
         }),
@@ -1041,6 +1107,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
           {
             key: "Mod-s",
             run: () => {
+              flushPendingContent();
               callbacksRef.current.onSave(activePathRef.current);
               return true;
             },
@@ -1085,6 +1152,16 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     viewRef.current = view;
 
     return () => {
+      flushPendingContent();
+      if (contentTimerRef.current !== null) {
+        window.clearTimeout(contentTimerRef.current);
+      }
+      if (cursorTimerRef.current !== null) {
+        window.clearTimeout(cursorTimerRef.current);
+      }
+      if (liveContentGetterRef) {
+        liveContentGetterRef.current = null;
+      }
       stateCacheRef.current.clear();
       view.destroy();
       viewRef.current = null;
@@ -1094,6 +1171,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
 
   // Switch EditorState smoothly when active tab changes
   useEffect(() => {
+    flushPendingContent();
     const view = viewRef.current;
     if (!view) return;
 
