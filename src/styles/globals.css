@@ -1,0 +1,434 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="dark"] {
+  --bg-chrome: #0e1016;
+  --bg-sidebar: #101219;
+  --bg-editor: #13161f;
+  --bg-surface: #181c27;
+  --bg-surface-hover: #1e2331;
+  --bg-active: rgba(139, 92, 246, 0.14);
+  --bg-pill: rgba(255, 255, 255, 0.045);
+  --bg-pill-hover: rgba(255, 255, 255, 0.075);
+
+  --border-subtle: rgba(255, 255, 255, 0.065);
+  --border-strong: rgba(255, 255, 255, 0.12);
+
+  --text-primary: #e6eaf2;
+  --text-secondary: #8c96a9;
+  --text-muted: #586277;
+
+  --accent: #8b5cf6;
+  --accent-soft: #a78bfa;
+  --accent-bg: rgba(139, 92, 246, 0.15);
+
+  --danger: #f87171;
+  --success: #4ade80;
+  --warning: #fbbf24;
+
+  --shadow-popover: 0 18px 48px rgba(0, 0, 0, 0.45);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.11);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.2);
+
+  color-scheme: dark;
+}
+
+[data-theme="light"] {
+  --bg-chrome: #f3f4f7;
+  --bg-sidebar: #f6f7f9;
+  --bg-editor: #ffffff;
+  --bg-surface: #eceef3;
+  --bg-surface-hover: #e5e8ef;
+  --bg-active: rgba(124, 58, 237, 0.1);
+  --bg-pill: rgba(15, 23, 42, 0.045);
+  --bg-pill-hover: rgba(15, 23, 42, 0.08);
+
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.15);
+
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #94a3b8;
+
+  --accent: #7c3aed;
+  --accent-soft: #6d28d9;
+  --accent-bg: rgba(124, 58, 237, 0.1);
+
+  --danger: #dc2626;
+  --success: #16a34a;
+  --warning: #d97706;
+
+  --shadow-popover: 0 16px 40px rgba(15, 23, 42, 0.12);
+  --scrollbar-thumb: rgba(15, 23, 42, 0.14);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.26);
+
+  color-scheme: light;
+}
+
+/* Accent color presets */
+[data-accent="violet"] {
+  --accent: #8b5cf6;
+  --accent-soft: #a78bfa;
+  --accent-bg: rgba(139, 92, 246, 0.15);
+  --bg-active: rgba(139, 92, 246, 0.14);
+}
+[data-theme="light"][data-accent="violet"] {
+  --accent: #7c3aed;
+  --accent-soft: #6d28d9;
+}
+
+[data-accent="blue"] {
+  --accent: #3b82f6;
+  --accent-soft: #60a5fa;
+  --accent-bg: rgba(59, 130, 246, 0.15);
+  --bg-active: rgba(59, 130, 246, 0.14);
+}
+[data-theme="light"][data-accent="blue"] {
+  --accent: #2563eb;
+  --accent-soft: #1d4ed8;
+}
+
+[data-accent="emerald"] {
+  --accent: #10b981;
+  --accent-soft: #34d399;
+  --accent-bg: rgba(16, 185, 129, 0.15);
+  --bg-active: rgba(16, 185, 129, 0.14);
+}
+[data-theme="light"][data-accent="emerald"] {
+  --accent: #059669;
+  --accent-soft: #047857;
+}
+
+[data-accent="amber"] {
+  --accent: #f59e0b;
+  --accent-soft: #fbbf24;
+  --accent-bg: rgba(245, 158, 11, 0.15);
+  --bg-active: rgba(245, 158, 11, 0.14);
+}
+[data-theme="light"][data-accent="amber"] {
+  --accent: #d97706;
+  --accent-soft: #b45309;
+}
+
+[data-accent="rose"] {
+  --accent: #f43f5e;
+  --accent-soft: #fb7185;
+  --accent-bg: rgba(244, 63, 94, 0.15);
+  --bg-active: rgba(244, 63, 94, 0.14);
+}
+[data-theme="light"][data-accent="rose"] {
+  --accent: #e11d48;
+  --accent-soft: #be123c;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--bg-chrome);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-size: 13px;
+}
+
+/* Custom ultra-thin scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+
+.drag-region {
+  -webkit-app-region: drag;
+}
+
+.no-drag {
+  -webkit-app-region: no-drag;
+}
+
+.select-none-ui {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Smooth highlight pulse when jumping from outline */
+@keyframes kestrel-jump-pulse {
+  0% {
+    background-color: rgba(139, 92, 246, 0.28);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.cm-kestrel-jump-line {
+  animation: kestrel-jump-pulse 900ms ease-out forwards;
+}
+
+.font-mono-code {
+  font-family: "JetBrains Mono", "SF Mono", "Fira Code", Menlo, Monaco,
+    Consolas, monospace;
+}
+
+/* Subtle fade-in for toasts & popovers */
+@keyframes kestrel-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-in {
+  animation: kestrel-fade-in 140ms ease-out forwards;
+}
+
+/* Phase 3: CodeMirror LSP tooltips, diagnostics & Git gutter */
+.cm-tooltip {
+  background-color: var(--bg-surface) !important;
+  color: var(--text-primary) !important;
+  border: 1px solid var(--border-strong) !important;
+  border-radius: 8px !important;
+  box-shadow: var(--shadow-popover) !important;
+  overflow: hidden;
+}
+
+.cm-tooltip-autocomplete > ul {
+  font-family: "JetBrains Mono", "SF Mono", Menlo, monospace !important;
+  font-size: 12px !important;
+  max-height: 240px !important;
+  padding: 4px !important;
+}
+
+.cm-tooltip-autocomplete > ul > li {
+  border-radius: 5px;
+  padding: 3px 8px !important;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cm-tooltip-autocomplete > ul > li[aria-selected] {
+  background-color: var(--bg-active) !important;
+  color: var(--text-primary) !important;
+}
+
+.cm-completionDetail {
+  color: var(--text-muted) !important;
+  font-size: 11px !important;
+  margin-left: auto;
+  max-width: 300px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cm-completionInfo {
+  padding: 8px 10px !important;
+  font-size: 11.5px !important;
+  line-height: 1.5 !important;
+  max-width: 380px !important;
+  white-space: pre-wrap !important;
+  word-break: break-word !important;
+  color: var(--text-secondary) !important;
+}
+
+.cm-kestrel-hover {
+  padding: 9px 12px;
+  max-width: 520px;
+  max-height: 290px;
+  overflow-y: auto;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-primary);
+}
+
+.cm-kestrel-hover-sig {
+  font-family: "JetBrains Mono", "SF Mono", Menlo, monospace;
+  font-size: 11.5px;
+  color: var(--accent-soft);
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.cm-kestrel-hover-doc {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.cm-kestrel-hover-meta {
+  margin-top: 7px;
+  padding-top: 5px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-family: "JetBrains Mono", "SF Mono", Menlo, monospace;
+}
+
+.cm-completionIcon {
+  width: 14px !important;
+  opacity: 0.9 !important;
+}
+
+.cm-completionIcon-function::after { color: #60a5fa; }
+.cm-completionIcon-class::after { color: #7dd3fc; }
+.cm-completionIcon-interface::after { color: #5eead4; }
+.cm-completionIcon-property::after,
+.cm-completionIcon-variable::after { color: #c084fc; }
+.cm-completionIcon-keyword::after { color: #f472b6; }
+.cm-completionIcon-enum::after { color: #fb923c; }
+
+/* Inline parameter hint ghost text (IDEA-style `param = default`) */
+.cm-kestrel-param-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: "JetBrains Mono", "SF Mono", Menlo, monospace;
+  font-size: 0.92em;
+  pointer-events: none;
+  user-select: none;
+  opacity: 0.56;
+  color: var(--text-muted);
+  white-space: pre;
+}
+
+.cm-kestrel-param-hint-active {
+  color: var(--text-secondary);
+}
+
+.cm-kestrel-param-hint-rest {
+  opacity: 0.72;
+}
+
+.cm-kestrel-param-hint-key {
+  font-size: 9px;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 3px;
+  background-color: var(--bg-surface-hover);
+  color: var(--text-muted);
+  border: 1px solid var(--border-subtle);
+  opacity: 0.85;
+  vertical-align: middle;
+}
+
+.cm-kestrel-git-gutter {
+  width: 4px;
+  padding-right: 2px;
+}
+
+.cm-git-bar-added {
+  width: 2.5px;
+  height: 100%;
+  background-color: #4ade80;
+  border-radius: 1px;
+}
+
+.cm-git-bar-modified {
+  width: 2.5px;
+  height: 100%;
+  background-color: #60a5fa;
+  border-radius: 1px;
+}
+
+.cm-git-bar-deleted {
+  width: 6px;
+  height: 2px;
+  background-color: #f87171;
+  border-radius: 1px;
+  margin-top: 2px;
+}
+
+.cm-diagnostic {
+  padding: 6px 10px !important;
+  font-size: 12px !important;
+}
+
+.cm-diagnostic-error {
+  border-left: 3px solid var(--danger) !important;
+}
+
+.cm-diagnostic-warning {
+  border-left: 3px solid var(--warning) !important;
+}
+
+/* Phase 4: Breakpoints & active execution line */
+.cm-kestrel-bp-gutter {
+  width: 14px;
+  cursor: pointer;
+}
+
+.kestrel-progress-indeterminate {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 42%;
+  animation: kestrel-progress-slide 1.15s ease-in-out infinite;
+}
+
+@keyframes kestrel-progress-slide {
+  0% {
+    left: -42%;
+  }
+  100% {
+    left: 100%;
+  }
+}
+
+.cm-kestrel-bp-gutter .cm-gutterElement {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cm-bp-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background-color: #f43f5e;
+  box-shadow: 0 0 0 1.5px rgba(244, 63, 94, 0.28);
+}
+
+.cm-bp-exec-arrow {
+  width: 0;
+  height: 0;
+  border-top: 4.5px solid transparent;
+  border-bottom: 4.5px solid transparent;
+  border-left: 7px solid #fbbf24;
+}
+
+.cm-kestrel-debug-line {
+  background-color: rgba(251, 191, 36, 0.16) !important;
+}

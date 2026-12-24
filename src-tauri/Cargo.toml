@@ -1,0 +1,31 @@
+[package]
+name = "kestrel"
+version = "0.1.0"
+description = "Lightweight Kotlin IDE powered by Rust and Tauri v2"
+authors = ["Kestrel"]
+edition = "2021"
+
+[lib]
+name = "kestrel_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tree-sitter = "0.24"
+tree-sitter-kotlin-ng = "1.1"
+ignore = "0.4"
+nucleo-matcher = "0.3"
+grep-searcher = "0.1"
+grep-regex = "0.1"
+grep-matcher = "0.1"
+portable-pty = "0.8"
+regex = "1"
+git2 = { version = "0.19", default-features = false }
+zip = { version = "2", default-features = false, features = ["deflate"] }

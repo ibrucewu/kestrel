@@ -1,0 +1,9 @@
+node_modules
+dist
+src-tauri/target
+src-tauri/gen
+sample-kotlin-project/build
+sample-kotlin-project/.gradle
+.kestrel
+.DS_Store
+*.log
