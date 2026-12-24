@@ -6,6 +6,18 @@
 
 ---
 
+## 界面预览
+
+### 极简主界面（浅色主题 · `intellij-server` LSP · 只读标准库源码）
+
+![Kestrel 编辑器主界面](docs/screenshots/kestrel-editor.jpg)
+
+### 智能点号补全（`kotlin.text` 标准库扩展与作用域函数）
+
+![Kestrel 智能补全](docs/screenshots/kestrel-autocomplete.jpg)
+
+---
+
 ## 核心特性
 
 ### 1. 极速启动与克制体验
