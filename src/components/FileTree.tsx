@@ -29,7 +29,7 @@ interface FileTreeProps {
   onRefresh: () => void;
   onCollapseAll: () => void;
   onCreateEntry: (parentDir: string, name: string, isDir: boolean) => Promise<void>;
-  onDeleteEntry: (entry: FileEntry) => Promise<void>;
+  onDeleteEntry: (entry: FileEntry) => void;
   onRenameEntry: (entry: FileEntry, newName: string) => Promise<void>;
 }
 
@@ -311,7 +311,7 @@ export const FileTree: React.FC<FileTreeProps> = ({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        void onDeleteEntry(entry);
+                        onDeleteEntry(entry);
                       }}
                       className="p-0.5 rounded hover:opacity-100 opacity-70 cursor-pointer"
                       style={{ color: "var(--danger)" }}
