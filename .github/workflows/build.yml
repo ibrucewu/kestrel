@@ -1,15 +1,12 @@
 name: Build (macOS)
 
-# Verify every PR and main push actually compiles on macOS:
-# frontend typecheck + bundle, then the Tauri/Rust app binary.
-# Packaging/signing is intentionally skipped (--no-bundle);
-# this is a compile check, not a release pipeline.
-
 on:
-  workflow_dispatch:
   push:
     branches: [ci/verify-build]
-  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 concurrency:
   group: build-${{ github.ref }}
@@ -39,5 +36,17 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build app (no bundle)
-        run: pnpm tauri build --no-bundle
+      - name: Build app bundle (dmg)
+        run: pnpm tauri build --bundles dmg
+
+      - name: Publish test release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.0-test.20261224
+          name: Kestrel v0.1.0 test build (2026-12-24)
+          prerelease: true
+          body: |
+            测试版安装包（未签名，首次打开请右键点「打开」）。
+            包含：破坏性操作确认（#1）、关窗口/退出未保存拦截（PR #3，未合并上游）。
+            仅供真机验证，非正式发布。
+          files: src-tauri/target/release/bundle/dmg/*.dmg
